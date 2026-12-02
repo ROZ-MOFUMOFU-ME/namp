@@ -619,6 +619,8 @@ export default class Sv2Server extends events.EventEmitter {
             (p) => options.ports[p] && options.ports[p].sv2
         );
         this.connections = new Set<Sv2Connection>();
+        // See pause().
+        this.paused = false;
         this.bannedIPs = new Map<string, number>();
         this.servers = [];
         this.timers = [];
@@ -769,7 +771,25 @@ export default class Sv2Server extends events.EventEmitter {
         }
     }
 
+    /**
+     * While paused (shares cannot be recorded, see shareProcessor.ts) new
+     * miners are turned away at connect, and pause() drops the connected ones,
+     * so their mining software moves on to its other pools.
+     */
+    pause() {
+        this.paused = true;
+        for (const connection of this.connections) connection.socket.destroy();
+    }
+
+    resume() {
+        this.paused = false;
+    }
+
     accept(socket: net.Socket) {
+        if (this.paused) {
+            socket.destroy();
+            return;
+        }
         const ip = normalizeIp(socket.remoteAddress);
         const remaining = this.banRemaining(ip);
         if (remaining > 0) {

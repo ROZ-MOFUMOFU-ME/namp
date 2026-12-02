@@ -293,6 +293,30 @@ A systemd unit works the same way (`ExecStart=/usr/bin/npm start`,
 the website ([reverse-proxy.md](reverse-proxy.md)) and read
 [security.md](security.md) before opening the ports to the internet.
 
+### When Redis is unreachable
+
+Shares and found blocks are recorded in Redis, so a pool takes miners only
+while Redis takes writes. Every stratum worker writes a small key
+(`<coin>:writeCheck`) every 5 seconds. When none has succeeded for 30
+seconds, the log says `Redis (<host>:<port>) has taken no write for 30 s:
+miners are turned away until it does`, and every port of that pool (Stratum
+V1 and V2, getwork, Ethash) turns miners away: the connected ones are
+dropped, so their mining software moves on to its other pools. The pool
+takes miners again by itself once a write succeeds (`Redis takes writes
+again`). At startup a pool also waits for the first write. A shorter outage,
+such as a Redis restart, drops no one: the writes made meanwhile wait in
+memory and go out on reconnect.
+
+A block found while Redis is away is written to `unrecorded-blocks/` in the
+working directory before it goes to Redis, and the file is deleted once
+Redis has it. Files left there by a restart are recorded as soon as Redis
+takes writes (`Block <height> recorded from …`); such a block closes the round
+as it stands in Redis at that moment, like a block found then. A mark in
+Redis (`<coin>:recordedBlock:<hash>`, kept for 7 days) keeps a block from
+being recorded twice. A file that stays in the directory is a block nobody
+has been credited for yet: check the log and the pool's Redis address, and
+keep the directory when moving or reinstalling a pool.
+
 ## Docker
 
 ```bash

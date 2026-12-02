@@ -1,5 +1,9 @@
 import test, { before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import { createClient } from 'redis';
 
 import ShareProcessor from '../src/shareProcessor.ts';
@@ -41,14 +45,81 @@ const silentLogger: any = {
 // so the test process can exit on its own.
 const processors: any[] = [];
 
-function makeProcessor(paymentMode?: string, extra: any = {}) {
-    const processor: any = new (ShareProcessor as any)(silentLogger, {
-        coin: { name: COIN, symbol: 'TST' },
-        redis: { host: HOST, port: PORT },
-        paymentProcessing: paymentMode ? { paymentMode, ...extra } : undefined
-    });
+// Found blocks are journaled here instead of ./unrecorded-blocks.
+const journalDir = fs.mkdtempSync(path.join(os.tmpdir(), 'namp-journal-'));
+const journalFiles = () =>
+    fs.readdirSync(journalDir).filter((name) => name.endsWith('.json'));
+
+function makeProcessor(
+    paymentMode?: string,
+    extra: any = {},
+    // port: reach Redis through a relay; the rest are ShareProcessorInternals
+    { port = PORT, ...internals }: any = {}
+) {
+    const processor: any = new (ShareProcessor as any)(
+        silentLogger,
+        {
+            coin: { name: COIN, symbol: 'TST' },
+            redis: { host: HOST, port },
+            paymentProcessing: paymentMode
+                ? { paymentMode, ...extra }
+                : undefined
+        },
+        { journalDir, ...internals }
+    );
     processors.push(processor);
     return processor;
+}
+
+async function until(
+    condition: () => boolean | Promise<boolean>,
+    timeoutMs = 5000
+) {
+    const deadline = Date.now() + timeoutMs;
+    while (!(await condition())) {
+        if (Date.now() > deadline) throw new Error('timed out');
+        await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+}
+
+/**
+ * A TCP relay to the test Redis: cut() makes Redis unreachable (connections
+ * dropped, the port refusing), open() brings it back on the same port.
+ */
+const relays: any[] = [];
+async function relay() {
+    const sockets = new Set<net.Socket>();
+    let server: net.Server;
+    let port = 0;
+    const open = () =>
+        new Promise<void>((resolve) => {
+            server = net.createServer((client) => {
+                const upstream = net.connect(PORT, HOST);
+                client.pipe(upstream).pipe(client);
+                for (const socket of [client, upstream]) {
+                    sockets.add(socket);
+                    socket.on('error', () => {});
+                    socket.on('close', () => {
+                        sockets.delete(socket);
+                        client.destroy();
+                        upstream.destroy();
+                    });
+                }
+            });
+            server.listen(port, HOST, () => {
+                port = (server.address() as net.AddressInfo).port;
+                resolve();
+            });
+        });
+    const cut = () =>
+        new Promise<void>((resolve) => {
+            for (const socket of sockets) socket.destroy();
+            server.close(() => resolve());
+        });
+    await open();
+    const link = { port, open, cut };
+    relays.push(link);
+    return link;
 }
 
 /** handleShare fires its Redis writes without awaiting; give them a turn. */
@@ -73,9 +144,10 @@ before(async () => {
 });
 
 after(async () => {
-    for (const processor of processors) {
-        await processor.connection.quit().catch(() => {});
-    }
+    // destroy(), not quit(): a QUIT to a cut relay would wait forever.
+    for (const processor of processors) processor.connection.destroy();
+    for (const link of relays) await link.cut();
+    fs.rmSync(journalDir, { recursive: true, force: true });
     if (available) {
         await clearCoinKeys();
         await redis.quit();
@@ -84,6 +156,7 @@ after(async () => {
 
 beforeEach(async () => {
     if (available) await clearCoinKeys();
+    for (const name of journalFiles()) fs.rmSync(path.join(journalDir, name));
 });
 
 const shareOf = (overrides: any = {}) => ({
@@ -274,5 +347,123 @@ test('PPS buffers each share for the per-share payout', async (t) => {
     assert.equal(
         await redis.hGet(`${COIN}:shares:roundCurrent`, 'MinerAddress.rig1'),
         '12'
+    );
+});
+
+/*
+ * Taking shares only while they can be recorded (2026-12-02: two pools whose
+ * Redis address had stopped answering kept mining for four hours, and the
+ * restart that fixed the address dropped every block they had found).
+ */
+
+test('miners wait for the first write; a short outage passes, a long one turns them away until Redis is back', async (t) => {
+    if (!available) return t.skip(`no Redis on ${HOST}:${PORT}`);
+
+    const link = await relay();
+    const processor = makeProcessor(
+        undefined,
+        {},
+        { port: link.port, graceMs: 600, checkIntervalMs: 50 }
+    );
+    const changes: boolean[] = [];
+    processor.onRecordingChange((recording: boolean) =>
+        changes.push(recording)
+    );
+    assert.equal(
+        processor.isRecording(),
+        false,
+        'not before Redis has taken a write'
+    );
+    await until(() => processor.isRecording());
+
+    await link.cut();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(
+        processor.isRecording(),
+        true,
+        'an outage shorter than the grace period drops no one'
+    );
+    await until(() => !processor.isRecording());
+
+    await link.open();
+    await until(() => processor.isRecording());
+    assert.deepEqual(changes, [true, false, true]);
+});
+
+test('a block found while Redis is away waits in a file and is recorded when Redis is back', async (t) => {
+    if (!available) return t.skip(`no Redis on ${HOST}:${PORT}`);
+
+    const link = await relay();
+    const processor = makeProcessor(
+        undefined,
+        {},
+        { port: link.port, checkIntervalMs: 50 }
+    );
+    await until(() => processor.isRecording());
+    await link.cut();
+    await until(() => !processor.connection.isReady);
+
+    processor.handleShare(
+        true,
+        true,
+        shareOf({ blockHash: 'bh'.repeat(16), txHash: 'tx'.repeat(16) })
+    );
+    assert.equal(journalFiles().length, 1, 'the block is on disk at once');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(await redis.exists(`${COIN}:blocksPending`), 0);
+
+    await link.open();
+    await until(async () => (await redis.sCard(`${COIN}:blocksPending`)) === 1);
+    await until(() => journalFiles().length === 0);
+    assert.equal(
+        await redis.hGet(`${COIN}:shares:round4321`, 'MinerAddress.rig1'),
+        '16'
+    );
+    assert.equal(await redis.hGet(`${COIN}:stats`, 'validBlocks'), '1');
+});
+
+test('a block left in a file by a pool process that stopped is recorded by the next one, once', async (t) => {
+    if (!available) return t.skip(`no Redis on ${HOST}:${PORT}`);
+
+    const link = await relay();
+    const first = makeProcessor(
+        undefined,
+        {},
+        { port: link.port, checkIntervalMs: 50 }
+    );
+    await until(() => first.isRecording());
+    await link.cut();
+    await until(() => !first.connection.isReady);
+    first.handleShare(
+        true,
+        true,
+        shareOf({ blockHash: 'bh'.repeat(16), txHash: 'tx'.repeat(16) })
+    );
+    // The process stops: what node-redis held in memory is gone, the file is not.
+    first.connection.destroy();
+    const [name] = journalFiles();
+    const file = path.join(journalDir, name);
+    const content = fs.readFileSync(file, 'utf8');
+    // Files are retried once they are a minute old.
+    const minutesAgo = (Date.now() - 2 * 60 * 1000) / 1000;
+    fs.utimesSync(file, minutesAgo, minutesAgo);
+
+    makeProcessor(undefined, {}, { checkIntervalMs: 50 });
+    await until(async () => (await redis.sCard(`${COIN}:blocksPending`)) === 1);
+    await until(() => journalFiles().length === 0);
+    const [pending] = await redis.sMembers(`${COIN}:blocksPending`);
+    assert.equal(pending.split(':')[0], 'bh'.repeat(16));
+    assert.equal(await redis.hGet(`${COIN}:stats`, 'validBlocks'), '1');
+
+    // The same file again (another process retrying it, or a retry whose reply
+    // was lost) changes nothing.
+    fs.writeFileSync(file, content);
+    fs.utimesSync(file, minutesAgo, minutesAgo);
+    await until(() => journalFiles().length === 0);
+    assert.equal(await redis.sCard(`${COIN}:blocksPending`), 1);
+    assert.equal(await redis.hGet(`${COIN}:stats`, 'validBlocks'), '1');
+    assert.equal(
+        await redis.hGet(`${COIN}:shares:round4321`, 'MinerAddress.rig1'),
+        '16'
     );
 });

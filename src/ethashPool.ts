@@ -55,6 +55,7 @@ class EthashPool extends events.EventEmitter {
 
         let pollTimer: any = null;
         let stopped = false;
+        let paused = false; // see pause()
 
         this.options = options;
         this.authorizeFn = authorizeFn;
@@ -219,6 +220,7 @@ class EthashPool extends events.EventEmitter {
                 },
                 authorizeFn
             );
+            if (paused) server.pause();
             // Miners hash against their SHARE boundary: the port difficulty,
             // capped at the network's so no block solution goes unsubmitted.
             // Cached per (difficulty, network boundary) — every miner on a port
@@ -528,6 +530,20 @@ class EthashPool extends events.EventEmitter {
             pollTimer = null;
             if (_this.stratumServer) _this.stratumServer.stop(callback);
             else callback?.();
+        };
+
+        /*
+         * The pool worker pauses the pool while shares cannot be recorded
+         * (shareProcessor.ts): the stratum turns miners away until resume().
+         * A stratum started later starts in the current state.
+         */
+        this.pause = function () {
+            paused = true;
+            _this.stratumServer?.pause();
+        };
+        this.resume = function () {
+            paused = false;
+            _this.stratumServer?.resume();
         };
     }
 }

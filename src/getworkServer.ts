@@ -117,6 +117,15 @@ const GetworkServer = function (
     // each worker once and remember it, so authorizeFn (and its "Authorized" log line) runs
     // once per worker — like stratum's connect — instead of on every poll.
     const authorizedWorkers = new Set<string>();
+    // While paused (shares cannot be recorded, see shareProcessor.ts) every
+    // request is answered 503, so no work goes out and no share comes in.
+    let paused = false;
+    this.pause = function () {
+        paused = true;
+    };
+    this.resume = function () {
+        paused = false;
+    };
 
     function sessionFor(worker: string, portCfg: any) {
         let s = sessions[worker];
@@ -233,6 +242,21 @@ const GetworkServer = function (
             let body = '';
             req.on('data', (c: any) => (body += c));
             req.on('end', function () {
+                if (paused) {
+                    res.setHeader('Content-Type', 'application/json');
+                    res.writeHead(503);
+                    res.end(
+                        JSON.stringify({
+                            result: null,
+                            error: {
+                                code: -1,
+                                message: 'pool is not taking work right now'
+                            },
+                            id: 1
+                        })
+                    );
+                    return;
+                }
                 const ip = normalizeIp(req.socket.remoteAddress);
                 let worker = '';
                 const auth = req.headers['authorization'];

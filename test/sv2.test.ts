@@ -102,6 +102,8 @@ async function startPool(sv2Port: number, extra: any = {}) {
     pool.on('log', (severity: string, text: string) =>
         logs.push(`${severity}: ${text}`)
     );
+    // As the pool worker does until Redis has taken a write.
+    if (extra.pausedAtStart) pool.pause();
     pool.start();
     await new Promise<void>((resolve, reject) => {
         pool.once('started', resolve);
@@ -599,4 +601,63 @@ test('a V1 port and a V2 port on one pool: the V1 server leaves the V2 port alon
         probe.once('data', (d) => resolve(d.toString()))
     );
     assert.equal(JSON.parse(chunk.split('\n')[0]).id, 1);
+});
+
+test('a paused pool turns miners away on V1 and V2 ports and drops the connected ones until it resumes', async () => {
+    const v1 = base + 5;
+    const v2 = base + 6;
+    // Paused before the servers open, as the pool worker leaves it until
+    // Redis has taken a write.
+    const { pool } = await startPool(v2, {
+        ports: { [v1]: { diff: 0.001 } },
+        pausedAtStart: true
+    });
+    /** Whether the port answers a V1 subscribe (V2 speaks only after a handshake). */
+    const probeV1 = () =>
+        new Promise<{ answered: boolean; socket: net.Socket }>((resolve) => {
+            const socket = net.connect(v1, HOST);
+            cleanup.push(() => socket.destroy());
+            socket.on('connect', () =>
+                socket.write(
+                    JSON.stringify({
+                        id: 1,
+                        method: 'mining.subscribe',
+                        params: ['probe']
+                    }) + '\n'
+                )
+            );
+            socket.on('error', () => {});
+            socket.once('data', () => resolve({ answered: true, socket }));
+            socket.once('close', () => resolve({ answered: false, socket }));
+        });
+    const closedAtOnce = (port: number) =>
+        new Promise<boolean>((resolve) => {
+            const socket = net.connect(port, HOST);
+            cleanup.push(() => socket.destroy());
+            socket.on('error', () => {});
+            socket.once('close', () => resolve(true));
+            setTimeout(() => resolve(false), 1000);
+        });
+
+    assert.equal((await probeV1()).answered, false, 'V1 turned away');
+    assert.equal(await closedAtOnce(v2), true, 'V2 turned away');
+
+    pool.resume();
+    const v1Miner = await probeV1();
+    assert.equal(v1Miner.answered, true, 'V1 taken after resume');
+    const v2Miner = await connect(v2);
+
+    const dropped = Promise.all(
+        [v1Miner.socket, v2Miner.socket].map(
+            (socket) =>
+                new Promise<void>((resolve) =>
+                    socket.once('close', () => resolve())
+                )
+        )
+    );
+    pool.pause();
+    await dropped;
+    assert.equal((await probeV1()).answered, false);
+    assert.equal(await closedAtOnce(v2), true);
+    pool.resume();
 });

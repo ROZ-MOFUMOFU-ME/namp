@@ -5,6 +5,15 @@ generated commit list, this file the summary.
 
 ## Unreleased
 
+- A pool takes miners only while Redis takes writes. A pool whose Redis had
+  stopped answering used to keep mining: node-redis held the share and block
+  writes in memory for a reconnect that never came, a restart dropped them,
+  and the coins of the blocks found meanwhile stayed in the pool wallet,
+  credited to nobody. Now every port (Stratum V1 and V2, getwork, Ethash)
+  turns miners away once Redis has taken no write for 30 seconds, until it
+  takes one again; a found block is written to `unrecorded-blocks/` before
+  Redis, recorded from there after a restart, and never recorded twice. See
+  [When Redis is unreachable](docs/guide.md#when-redis-is-unreachable).
 - The web UI's "Pool wallet balance" label is translated in the 14
   languages that showed it in English, and the menu button's label exists
   in all 20. A test keeps the table complete: same keys and placeholders

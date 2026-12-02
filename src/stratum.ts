@@ -1195,7 +1195,28 @@ class StratumServer extends events.EventEmitter {
             }
         }
 
+        /*
+         * While paused (shares cannot be recorded, see shareProcessor.ts) new
+         * miners are turned away, including ones a switching port hands over,
+         * and pause() drops the connected ones, so their mining software moves
+         * on to its other pools.
+         */
+        let paused = false;
+        this.pause = function () {
+            paused = true;
+            for (const id of Object.keys(stratumClients)) {
+                stratumClients[id].socket.destroy();
+            }
+        };
+        this.resume = function () {
+            paused = false;
+        };
+
         this.handleNewClient = function (socket: net.Socket) {
+            if (paused) {
+                socket.destroy();
+                return null;
+            }
             socket.setKeepAlive(true);
             const subscriptionId = subscriptionCounter.next();
             const client = new StratumClient({

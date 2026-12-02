@@ -155,6 +155,17 @@ export default function (this: any, logger: Logger) {
         //Internal share / payment processing (shares are written to Redis).
         const shareProcessor = new (ShareProcessor as any)(logger, poolOptions);
 
+        // Miners are taken only while their shares can be recorded: the pool
+        // starts paused until Redis has taken a write, and pauses again
+        // whenever Redis stops taking them (see shareProcessor.ts).
+        const followRecording = function (pool: any) {
+            if (!shareProcessor.isRecording()) pool.pause();
+            shareProcessor.onRecordingChange(function (recording: boolean) {
+                if (recording) pool.resume();
+                else pool.pause();
+            });
+        };
+
         handlers.auth = function (
             port: any,
             workerName: any,
@@ -271,6 +282,7 @@ export default function (this: any, logger: Logger) {
                 poolOptions,
                 ethashAuthorize
             );
+            followRecording(ethashPool);
             ethashPool.on('log', function (severity: string, text: string) {
                 (logger as any)[severity](
                     logSystem,
@@ -378,6 +390,7 @@ export default function (this: any, logger: Logger) {
         // createPool takes (options, authorizeFn); a stray third argument
         // used to vanish behind an any-cast.
         const pool = createPool(poolOptions, authorizeFN);
+        followRecording(pool);
         pool.on(
             'share',
             function (isValidShare: any, isValidBlock: any, data: any) {

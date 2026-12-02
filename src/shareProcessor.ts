@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { createRedisClient, execCommands } from './redisUtil.ts';
 import type { Logger } from './logUtil.ts';
 
@@ -11,9 +13,77 @@ value: a hash with..
 
  */
 
-export default function (this: any, logger: Logger, poolConfig: any) {
+/*
+ * Shares and blocks are taken only while they can be recorded.
+ *
+ * On 2026-12-02 two pools pointed at a Redis address that had stopped
+ * answering. node-redis kept every write in memory for a reconnect that never
+ * came, while the stratum kept taking shares and submitting blocks; the
+ * restart that fixed the address dropped four hours of found blocks, and their
+ * coins sat in the pool wallet, credited to nobody.
+ *
+ * - A small write every CHECK_INTERVAL_MS shows whether Redis takes writes.
+ *   While none has succeeded for RECORDING_GRACE_MS, isRecording() is false
+ *   and the pool worker turns miners away (src/poolWorker.ts). A Redis restart
+ *   or a short network blip passes without dropping anyone: the writes made
+ *   meanwhile wait in node-redis and go out on reconnect.
+ * - A found block is written to a file in unrecorded-blocks/ before it goes to
+ *   Redis, and the file is removed once Redis has it. A block found in the
+ *   grace window therefore survives a restart. Every pool process retries the
+ *   files of its coin while Redis takes writes, and a mark in Redis keeps a
+ *   block from being recorded twice.
+ */
+const RECORDING_GRACE_MS = 30 * 1000;
+const CHECK_INTERVAL_MS = 5 * 1000;
+// A file younger than this is left to the write that created it (normally a
+// matter of milliseconds), so a retry does not race it.
+const RETRY_AFTER_MS = 60 * 1000;
+// How long Redis remembers a recorded block. It only has to outlast the file,
+// which is retried every few seconds while Redis takes writes.
+const RECORDED_MARK_TTL_S = 7 * 24 * 60 * 60;
+
+/*
+ * A found block's writes, run once: the first run records the block and sets
+ * the mark (KEYS[1]); a repeat finds the mark and does nothing. The commands
+ * (ARGV[1], JSON) run as in MULTI, where one failing command does not stop the
+ * rest, except that a RENAME of a key that does not exist is skipped
+ * (timesCurrent only exists for PPLNT). Returns 1 when this run recorded the
+ * block, 0 for a repeat, followed by the errors of failed commands.
+ */
+const RECORD_BLOCK_SCRIPT = `
+if redis.call('EXISTS', KEYS[1]) == 1 then return {0} end
+local result = {1}
+for _, command in ipairs(cjson.decode(ARGV[1])) do
+    if string.lower(command[1]) ~= 'rename' or redis.call('EXISTS', command[2]) == 1 then
+        local reply = redis.pcall(unpack(command))
+        if type(reply) == 'table' and reply.err then
+            table.insert(result, command[1] .. ' ' .. command[2] .. ': ' .. reply.err)
+        end
+    end
+end
+redis.call('SET', KEYS[1], '1', 'EX', ARGV[2])
+return result
+`;
+
+/** Timings and the journal directory, for tests. */
+export interface ShareProcessorInternals {
+    journalDir?: string;
+    graceMs?: number;
+    checkIntervalMs?: number;
+}
+
+export default function (
+    this: any,
+    logger: Logger,
+    poolConfig: any,
+    internals: ShareProcessorInternals = {}
+) {
     const redisConfig = poolConfig.redis;
     const coin = poolConfig.coin.name;
+    const journalDir =
+        internals.journalDir || path.resolve('unrecorded-blocks');
+    const graceMs = internals.graceMs ?? RECORDING_GRACE_MS;
+    const checkIntervalMs = internals.checkIntervalMs ?? CHECK_INTERVAL_MS;
     // Share-based accrual buffer: pps / dpps / fpps / ppsplus / smpps / esmpps
     // all accrue per-share value (drained by the payment processor on a timer,
     // independent of block finds), so each valid share's difficulty is mirrored
@@ -132,6 +202,191 @@ export default function (this: any, logger: Logger, poolConfig: any) {
             );
         });
 
+    // 'starting' until the first write succeeds; miners wait for it too.
+    let state: 'starting' | 'recording' | 'down' = 'starting';
+    const startedAt = Date.now();
+    let lastWriteAt = 0;
+    const recordingListeners: Array<(recording: boolean) => void> = [];
+
+    /** True while Redis has taken a write within the grace period. */
+    this.isRecording = function () {
+        return state === 'recording';
+    };
+    /** Calls `listener` with the new value whenever isRecording() changes. */
+    this.onRecordingChange = function (listener: (recording: boolean) => void) {
+        recordingListeners.push(listener);
+    };
+
+    function setState(next: typeof state) {
+        if (next === state) return;
+        const previous = state;
+        state = next;
+        if (next === 'down') {
+            logger.error(
+                logSystem,
+                logComponent,
+                logSubCat,
+                `Redis (${redisConfig.host}:${redisConfig.port}) has taken no write for ${graceMs / 1000} s: miners are turned away until it does (their shares and blocks could not be recorded)`
+            );
+        } else if (previous === 'down') {
+            logger.special(
+                logSystem,
+                logComponent,
+                logSubCat,
+                'Redis takes writes again: taking miners'
+            );
+        }
+        for (const listener of recordingListeners) {
+            listener(next === 'recording');
+        }
+    }
+
+    function checkRecording() {
+        const now = Date.now();
+        if (now - (lastWriteAt || startedAt) >= graceMs) setState('down');
+        // Only while connected: a write made now would otherwise wait in
+        // node-redis's offline queue and prove nothing.
+        if (!connection.isReady) return;
+        connection
+            .set(coin + ':writeCheck', String(now), {
+                expiration: { type: 'PX', value: graceMs * 2 }
+            })
+            .then(function () {
+                lastWriteAt = Date.now();
+                setState('recording');
+                retryJournal();
+            })
+            .catch(function () {});
+    }
+    const checkTimer = setInterval(checkRecording, checkIntervalMs);
+    checkTimer.unref?.();
+    connection.on('ready', checkRecording);
+
+    /*
+     * Found blocks: a file first, then Redis (see the top of this file).
+     */
+    function writeJournal(record: any) {
+        fs.mkdirSync(journalDir, { recursive: true });
+        const name =
+            `${coin}-${record.height}-${record.blockHash}`.replace(
+                /[^\w.-]/g,
+                '_'
+            ) + '.json';
+        const file = path.join(journalDir, name);
+        // Written whole, then renamed, so a reader never sees half a file.
+        fs.writeFileSync(file + '.tmp', JSON.stringify(record) + '\n', {
+            flush: true
+        });
+        fs.renameSync(file + '.tmp', file);
+        return file;
+    }
+
+    function writeBlock(record: any, file: string | null, isRetry: boolean) {
+        return connection
+            .sendCommand([
+                'EVAL',
+                RECORD_BLOCK_SCRIPT,
+                '1',
+                coin + ':recordedBlock:' + record.blockHash,
+                JSON.stringify(record.commands),
+                String(RECORDED_MARK_TTL_S)
+            ])
+            .then(function (reply: any) {
+                const [recorded, ...errors] = reply as [number, ...string[]];
+                if (errors.length) {
+                    logger.error(
+                        logSystem,
+                        logComponent,
+                        logSubCat,
+                        `Recording block ${record.height} had errors: ${errors.join('; ')}`
+                    );
+                }
+                if (isRetry && recorded === 1) {
+                    logger.special(
+                        logSystem,
+                        logComponent,
+                        logSubCat,
+                        `Block ${record.height} recorded from ${file}; it had not reached Redis`
+                    );
+                }
+                if (file) fs.rmSync(file, { force: true });
+            })
+            .catch(function (err: any) {
+                logger.error(
+                    logSystem,
+                    logComponent,
+                    logSubCat,
+                    `Block ${record.height} is not in Redis yet (${(err && err.message) || err})` +
+                        (file ? `; it stays in ${file} and is retried` : '')
+                );
+            });
+    }
+
+    function recordBlock(
+        height: number,
+        blockHash: string,
+        commands: Array<Array<string | number>>
+    ) {
+        const record = {
+            coin,
+            height,
+            blockHash,
+            commands: commands.map((command) => command.map(String))
+        };
+        let file: string | null = null;
+        try {
+            file = writeJournal(record);
+        } catch (err: any) {
+            logger.error(
+                logSystem,
+                logComponent,
+                logSubCat,
+                `Could not write block ${height} to ${journalDir} (${err.message}); it goes to Redis only`
+            );
+        }
+        if (!connection.isReady) {
+            logger.error(
+                logSystem,
+                logComponent,
+                logSubCat,
+                `Block ${height} found while Redis is unreachable; ` +
+                    (file
+                        ? `it is kept in ${file} until Redis has it`
+                        : 'it waits in memory for Redis')
+            );
+        }
+        return writeBlock(record, file, false);
+    }
+
+    // Files this process is retrying, so a slow attempt is not doubled.
+    const retrying = new Set<string>();
+    function retryJournal() {
+        let names: string[];
+        try {
+            names = fs.readdirSync(journalDir);
+        } catch {
+            return; // no block has been journaled here
+        }
+        for (const name of names) {
+            if (!name.endsWith('.json')) continue;
+            const file = path.join(journalDir, name);
+            if (retrying.has(file)) continue;
+            let record: any;
+            try {
+                if (Date.now() - fs.statSync(file).mtimeMs < RETRY_AFTER_MS)
+                    continue;
+                record = JSON.parse(fs.readFileSync(file, 'utf8'));
+            } catch {
+                continue; // removed meanwhile by another process
+            }
+            if (record.coin !== coin) continue;
+            retrying.add(file);
+            writeBlock(record, file, true).finally(function () {
+                retrying.delete(file);
+            });
+        }
+    }
+
     this.handleShare = function (
         isValidShare: boolean,
         isValidBlock: boolean,
@@ -197,12 +452,21 @@ export default function (this: any, logger: Logger, poolConfig: any) {
 
         if (isValidBlock) {
             // roundCurrent is created by the valid-share hincrbyfloat above (a
-            // block share is always a valid share), so renaming it within this
-            // same MULTI is safe. timesCurrent is handled below.
+            // block share is always a valid share), so renaming it in the same
+            // run is safe.
             redisCommands.push([
                 'rename',
                 coin + ':shares:roundCurrent',
                 coin + ':shares:round' + shareData.height
+            ]);
+            // timesCurrent (PPLNT per-worker round time, written by the master
+            // process) may not exist -- e.g. a block found before any non-block
+            // share recreated it for the round, or a PROP pool. The block
+            // script skips a RENAME of a missing key.
+            redisCommands.push([
+                'rename',
+                coin + ':shares:timesCurrent',
+                coin + ':shares:times' + shareData.height
             ]);
             redisCommands.push([
                 'sadd',
@@ -268,25 +532,7 @@ export default function (this: any, logger: Logger, poolConfig: any) {
         };
 
         if (isValidBlock) {
-            // timesCurrent (PPLNT per-worker round time, written by the master
-            // process) may not exist when a block is found -- e.g. a block found
-            // before any non-block share recreated it for the round, or a PROP
-            // pool. RENAME aborts on a missing key, failing just that command in
-            // the MULTI and logging a spurious error, so only snapshot it for the
-            // round when it actually exists.
-            connection
-                .exists(coin + ':shares:timesCurrent')
-                .then(function (exists) {
-                    if (exists) {
-                        redisCommands.push([
-                            'rename',
-                            coin + ':shares:timesCurrent',
-                            coin + ':shares:times' + shareData.height
-                        ]);
-                    }
-                    return execCommands(connection, redisCommands);
-                })
-                .catch(logMultiError);
+            recordBlock(shareData.height, shareData.blockHash, redisCommands);
         } else {
             execCommands(connection, redisCommands).catch(logMultiError);
         }

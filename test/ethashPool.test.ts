@@ -68,7 +68,8 @@ async function startPool(
     state: MockState,
     coin: any = {},
     ports?: any,
-    banning?: any
+    banning?: any,
+    pausedAtStart = false
 ) {
     const daemon = await startMockDaemon(state);
     cleanup.push(() => daemon.close());
@@ -96,6 +97,8 @@ async function startPool(
         pool.logs.push({ severity, text })
     );
 
+    // As the pool worker does until Redis has taken a write.
+    if (pausedAtStart) pool.pause();
     pool.start();
     await new Promise<void>((resolve, reject) => {
         pool.once('started', resolve);
@@ -641,4 +644,67 @@ test('banning drops a miner that spams invalid shares and blocks reconnects', as
         setTimeout(() => resolve(false), 3000);
     });
     assert.equal(await rejected, true, 'banned IPs are dropped on connect');
+});
+
+/**
+ * Connects, sends `request` (a line of JSON), and resolves with whether the
+ * pool answered; a connection closed without a word is a miner turned away.
+ */
+function probe(port: number, request: any) {
+    return new Promise<{ answered: boolean; socket: net.Socket }>((resolve) => {
+        const socket = net.connect(port, HOST);
+        cleanup.push(() => socket.destroy());
+        socket.on('connect', () =>
+            socket.write(JSON.stringify(request) + '\n')
+        );
+        socket.on('error', () => {});
+        socket.once('data', () => resolve({ answered: true, socket }));
+        socket.once('close', () => resolve({ answered: false, socket }));
+    });
+}
+
+test('a paused pool turns miners away and drops the connected ones until it resumes', async () => {
+    const state: MockState = {
+        calls: [],
+        submitted: [],
+        work: [HEADER, SEED, TIGHT_BOUNDARY, '0x2624a9'],
+        submitAccepts: true,
+        sawContentType: []
+    };
+    const stratumPort = 4400 + (process.pid % 100);
+    const login = {
+        id: 1,
+        method: 'eth_submitLogin',
+        params: ['0xwallet', 'x']
+    };
+    // Paused before the stratum opens, as the pool worker leaves it until
+    // Redis has taken a write.
+    const pool = await startPool(
+        state,
+        {},
+        { [stratumPort]: { diff: 4e9 } },
+        undefined,
+        true
+    );
+    assert.equal((await probe(stratumPort, login)).answered, false);
+
+    pool.resume();
+    const miner = new EthProxyClient(stratumPort);
+    cleanup.push(() => miner.close());
+    await miner.connected();
+    const reply = await miner.call('eth_submitLogin', ['0xwallet', 'x'], {
+        worker: 'rig1'
+    });
+    assert.equal(reply.result, true);
+    assert.equal((await miner.waitForPush())[0], HEADER);
+
+    const dropped = new Promise<void>((resolve) =>
+        miner.socket.once('close', () => resolve())
+    );
+    pool.pause();
+    await dropped;
+    assert.equal((await probe(stratumPort, login)).answered, false);
+
+    pool.resume();
+    assert.equal((await probe(stratumPort, login)).answered, true);
 });

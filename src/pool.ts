@@ -59,6 +59,25 @@ class Pool extends events.EventEmitter {
             else stopStratum();
         };
 
+        /*
+         * The pool worker pauses the pool while shares cannot be recorded
+         * (shareProcessor.ts): every server turns miners away until resume().
+         * A server created later starts in the current state.
+         */
+        let paused = false;
+        const servers = () =>
+            [_this.stratumServer, _this.sv2Server, _this.getworkServer].filter(
+                Boolean
+            );
+        this.pause = function () {
+            paused = true;
+            for (const server of servers()) server.pause();
+        };
+        this.resume = function () {
+            paused = false;
+            for (const server of servers()) server.resume();
+        };
+
         this.start = function () {
             SetupVarDiff();
             SetupApi();
@@ -860,6 +879,7 @@ class Pool extends events.EventEmitter {
 
         function StartStratumServer(finishedCallback: any) {
             _this.stratumServer = new (Server as any)(options, authorizeFn);
+            if (paused) _this.stratumServer.pause();
 
             _this.stratumServer
                 .on('started', function () {
@@ -884,6 +904,7 @@ class Pool extends events.EventEmitter {
                             emitLog,
                             emitErrorLog
                         );
+                        if (paused) _this.getworkServer.pause();
                         _this.getworkServer.start();
                     }
                     // Stratum V2 on the ports marked sv2: same job manager,
@@ -894,6 +915,7 @@ class Pool extends events.EventEmitter {
                         _this.jobManager,
                         (port: number) => _this.varDiff[port]
                     );
+                    if (paused) _this.sv2Server.pause();
                     _this.sv2Server
                         .on('log', function (severity: string, text: string) {
                             _this.emit('log', severity, text);

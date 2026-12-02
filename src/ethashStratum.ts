@@ -295,6 +295,20 @@ class EthashStratumServer extends events.EventEmitter {
         const boundaryFor = (client: any, work: any) =>
             _this.shareTargetFor(client.difficulty, work).boundary;
 
+        /*
+         * While paused (shares cannot be recorded, see shareProcessor.ts) new
+         * miners are turned away at connect, and pause() drops the connected
+         * ones, so their mining software moves on to its other pools.
+         */
+        let paused = false;
+        this.pause = function () {
+            paused = true;
+            for (const id of Object.keys(clients)) clients[id].disconnect();
+        };
+        this.resume = function () {
+            paused = false;
+        };
+
         this.addBannedIP = function (ip: string) {
             bannedIPs[ip] = Date.now();
         };
@@ -465,7 +479,10 @@ class EthashStratumServer extends events.EventEmitter {
                 const server = net.createServer(
                     { allowHalfOpen: false },
                     function (socket: any) {
-                        if (_this.isBanned(normalizeIp(socket.remoteAddress))) {
+                        if (
+                            paused ||
+                            _this.isBanned(normalizeIp(socket.remoteAddress))
+                        ) {
                             socket.destroy();
                             return;
                         }

@@ -13,3 +13,7 @@ coins/regtest/
 coins/testnet/
 .bootlog
 logs/
+
+# Found blocks waiting to be recorded in Redis (see src/shareProcessor.ts).
+# Normally empty; a file here is a block the pool has not credited yet.
+unrecorded-blocks/
