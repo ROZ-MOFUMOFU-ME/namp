@@ -98,6 +98,8 @@ is already in `coin:shares:roundCurrent`.
 `coin:shares:roundCurrent` (hash worker→diff), `coin:shares:round<height>`,
 `coin:shares:timesCurrent`/`times<height>` (pplnt), `coin:blocksPending`
 (member `hash:tx:height:worker:time`), `coin:blocksConfirmed`/`Kicked`,
+`coin:blocksConfirmedRecent` (zset of the newest 50 confirmed blocks, scored
+by height; stats reads this instead of the whole confirmed set),
 `coin:balances` (owed/unpaid), `coin:payouts` (lifetime), `coin:immature`,
 `coin:payments` (audit zset), `coin:hashrate`, `coin:stats` (networkDiff/Blocks/Hash).
 

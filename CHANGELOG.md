@@ -5,6 +5,15 @@ generated commit list, this file the summary.
 
 ## Unreleased
 
+- Stats reads only the newest 50 confirmed blocks. `<coin>:blocksConfirmed`
+  only grows, and stats read the whole set on every update to show the
+  newest 50: megabytes per update for a coin with 100,000 confirmed blocks,
+  terabytes a week from a shared Redis to the pool hosts. Both payment
+  processors now also file each confirmed block in
+  `<coin>:blocksConfirmedRecent`, a sorted set of the newest 50 by height,
+  and stats reads only that; the confirmed count still comes from the full
+  set. Once per start, stats fills the index from the full set, so blocks
+  confirmed by an older version appear after the next restart.
 - A pool takes miners only while Redis takes writes. A pool whose Redis had
   stopped answering used to keep mining: node-redis held the share and block
   writes in memory for a reconnect that never came, a restart dropped them,
