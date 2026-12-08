@@ -719,7 +719,7 @@ function SetupForPool(
             stopped = true;
             if (timer) clearTimeout(timer);
             if (blockTimer) clearTimeout(blockTimer);
-            await redisClient.quit().catch(() => {});
+            await redisClient.close().catch(() => {});
         }
     };
 

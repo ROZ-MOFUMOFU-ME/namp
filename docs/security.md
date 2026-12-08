@@ -25,6 +25,14 @@ The password can come from the `REDIS_PASSWORD` environment variable instead,
 so it never sits in a config file. NAMP prints a `[SECURITY]` warning at
 startup when it is told to reach a non-loopback Redis with no password.
 
+To give a running pool a password without stopping it, give it to the pool
+first and restart the pool: NAMP logs in with `HELLO 3 AUTH default
+<password>`, which a Redis without a password accepts. Then set it on the
+server (`CONFIG SET requirepass …`, then `CONFIG REWRITE`); connections that
+are already open stay logged in. A replica needs `masteruser default` and
+`masterauth` before its master gets the password, or it cannot reconnect
+in between.
+
 **2. The payout wallet.** For Ethash chains the node holds the key that signs
 payouts. Keep the account locked and let NAMP unlock it per run
 (`paymentProcessing.accountPassword`, which needs `personal` in

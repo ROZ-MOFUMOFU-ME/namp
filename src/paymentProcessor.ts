@@ -1,6 +1,7 @@
 import fs from 'fs';
 import {
     createRedisClient,
+    describeRedis,
     execCommands,
     recentConfirmedCommands
 } from './redisUtil.ts';
@@ -88,9 +89,7 @@ export default function (logger: Logger) {
                         ':' +
                         paymentDaemon.port +
                         ') and redis (' +
-                        poolOptions.redis.host +
-                        ':' +
-                        poolOptions.redis.port +
+                        describeRedis(poolOptions.redis) +
                         ')'
                 );
             });

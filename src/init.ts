@@ -3,7 +3,7 @@ import path from 'path';
 import os from 'os';
 import cluster from 'cluster';
 import extend from 'extend';
-import { createRedisClient, execCommands } from './redisUtil.ts';
+import { createRedisClient, describeRedis, execCommands } from './redisUtil.ts';
 import PoolLogger from './logUtil.ts';
 import CliListener from './cliListener.ts';
 import PoolWorker from './poolWorker.ts';
@@ -365,9 +365,7 @@ const spawnPoolWorkers = function () {
                     'PPLNT',
                     coin,
                     'TimeShare processing setup with redis (' +
-                        redisConfig.host +
-                        ':' +
-                        redisConfig.port +
+                        describeRedis(redisConfig) +
                         ')'
                 );
             });

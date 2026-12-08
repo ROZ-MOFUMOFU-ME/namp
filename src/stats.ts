@@ -5,6 +5,7 @@ import {
     createRedisClient,
     fillRecentConfirmed,
     recentConfirmedKey,
+    redisKey,
     RECENT_CONFIRMED
 } from './redisUtil.ts';
 import { parsePriceHash } from './priceProviders.ts';
@@ -87,20 +88,17 @@ export default function (
         const poolConfig = poolConfigs[coin];
         const redisConfig = poolConfig.redis;
 
+        const key = redisKey(redisConfig);
         for (let i = 0; i < redisClients.length; i++) {
             const client = redisClients[i];
-            if (
-                client.port === redisConfig.port &&
-                client.host === redisConfig.host
-            ) {
+            if (client.key === key) {
                 client.coins.push(coin);
                 return;
             }
         }
         redisClients.push({
             coins: [coin],
-            host: redisConfig.host,
-            port: redisConfig.port,
+            key,
             client: createRedisClient(redisConfig, function (err: any) {
                 logger.error(
                     logSystem,
@@ -1073,9 +1071,9 @@ export default function (
     this.shutdown = function (): Promise<unknown> {
         clearInterval(priceInterval);
         const closing = redisClients.map(function (entry: any) {
-            return entry.client.quit().catch(function () {});
+            return entry.client.close().catch(function () {});
         });
-        if (redisStats) closing.push(redisStats.quit().catch(function () {}));
+        if (redisStats) closing.push(redisStats.close().catch(function () {}));
         return Promise.all(closing);
     };
 }

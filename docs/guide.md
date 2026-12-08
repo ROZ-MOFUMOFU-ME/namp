@@ -317,6 +317,48 @@ being recorded twice. A file that stays in the directory is a block nobody
 has been credited for yet: check the log and the pool's Redis address, and
 keep the directory when moving or reinstalling a pool.
 
+### Redis with a standby (Sentinel)
+
+With a replica on a second host and
+[Redis Sentinel](https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/)
+watching both, a pool follows the master when Sentinel moves it. Give
+`redis` (the portal's or a pool's) a `sentinel` block; `host` and `port` are
+then ignored:
+
+```jsonc
+"redis": {
+    "host": "203.0.113.5", "port": 6379,     // ignored with "sentinel"
+    "sentinel": {
+        "name": "redis-6379",                 // as in `sentinel monitor <name> …`
+        "nodes": [
+            { "host": "203.0.113.5", "port": 26379 },
+            { "host": "203.0.113.6", "port": 26379 }
+        ],
+        "addressMap": { "10.0.0.5": "203.0.113.5", "10.0.0.6": "203.0.113.6" }
+    }
+}
+```
+
+- The pool asks the listed Sentinels for the master, connects to it, and
+  moves to the new master as soon as Sentinel announces a switch
+  (`switch-master`). A command that meets the old master after the switch
+  (`READONLY`, or a dropped connection) is sent again to the new one.
+- `addressMap`: Sentinel answers with the addresses the Redis hosts use among
+  themselves. When those are private, map each to one the pool host can
+  reach (the port is kept); an address not in the map is used as reported.
+- `password` stays the Redis password; `sentinel.password` is the Sentinels'
+  own (`requirepass` in `sentinel.conf`), if they have one.
+- Each pool host must reach the Sentinels and both Redis hosts: after a
+  failover the master is on the other one. Firewall the Sentinel port like
+  Redis itself; whoever reaches it can move the master.
+- A failover needs a majority of all Sentinels, so run three, on three
+  hosts; listing two of them here is enough.
+- Logs name the master `Sentinel master <name>` instead of `<host>:<port>`.
+  When no Sentinel answers at startup, the pool asks again every 5 seconds
+  and takes no miners meanwhile (see above).
+- A failover can lose the writes of its last moment that had not reached the
+  replica yet. Run drills (`SENTINEL FAILOVER <name>`) at a quiet time.
+
 ## Docker
 
 ```bash

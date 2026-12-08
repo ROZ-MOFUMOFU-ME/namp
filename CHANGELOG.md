@@ -5,6 +5,12 @@ generated commit list, this file the summary.
 
 ## Unreleased
 
+- A pool can follow a Redis master that Sentinel moves. With
+  `redis.sentinel` (`name`, `nodes`, and optionally `addressMap` and
+  `password`) a pool asks Sentinel for the master, moves to the new one on
+  a failover, and maps the private addresses Sentinel reports to ones it can
+  reach. Without it nothing changes. See
+  [Redis with a standby (Sentinel)](docs/guide.md#redis-with-a-standby-sentinel).
 - Stats reads only the newest 50 confirmed blocks. `<coin>:blocksConfirmed`
   only grows, and stats read the whole set on every update to show the
   newest 50: megabytes per update for a coin with 100,000 confirmed blocks,

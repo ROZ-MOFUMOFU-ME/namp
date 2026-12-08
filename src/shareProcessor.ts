@@ -1,6 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createRedisClient, execCommands } from './redisUtil.ts';
+import {
+    createRedisClient,
+    describeRedis,
+    execCommands,
+    sendRawCommand
+} from './redisUtil.ts';
 import type { Logger } from './logUtil.ts';
 
 /*
@@ -145,9 +150,7 @@ export default function (
             logComponent,
             logSubCat,
             'Share processing setup with redis (' +
-                redisConfig.host +
-                ':' +
-                redisConfig.port +
+                describeRedis(redisConfig) +
                 ')'
         );
     });
@@ -226,7 +229,7 @@ export default function (
                 logSystem,
                 logComponent,
                 logSubCat,
-                `Redis (${redisConfig.host}:${redisConfig.port}) has taken no write for ${graceMs / 1000} s: miners are turned away until it does (their shares and blocks could not be recorded)`
+                `Redis (${describeRedis(redisConfig)}) has taken no write for ${graceMs / 1000} s: miners are turned away until it does (their shares and blocks could not be recorded)`
             );
         } else if (previous === 'down') {
             logger.special(
@@ -282,15 +285,14 @@ export default function (
     }
 
     function writeBlock(record: any, file: string | null, isRetry: boolean) {
-        return connection
-            .sendCommand([
-                'EVAL',
-                RECORD_BLOCK_SCRIPT,
-                '1',
-                coin + ':recordedBlock:' + record.blockHash,
-                JSON.stringify(record.commands),
-                String(RECORDED_MARK_TTL_S)
-            ])
+        return sendRawCommand(connection, [
+            'EVAL',
+            RECORD_BLOCK_SCRIPT,
+            '1',
+            coin + ':recordedBlock:' + record.blockHash,
+            JSON.stringify(record.commands),
+            String(RECORDED_MARK_TTL_S)
+        ])
             .then(function (reply: any) {
                 const [recorded, ...errors] = reply as [number, ...string[]];
                 if (errors.length) {
