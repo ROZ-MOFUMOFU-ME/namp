@@ -301,6 +301,11 @@ test('a canonical block credits reward plus fees over the round', async (t) => {
     );
     assert.equal(await redis.sCard(`${COIN}:blocksPending`), 0);
     assert.equal(await redis.sCard(`${COIN}:blocksConfirmed`), 1);
+    assert.deepEqual(
+        await redis.zRange(`${COIN}:blocksConfirmedRecent`, 0, -1),
+        await redis.sMembers(`${COIN}:blocksConfirmed`),
+        'the confirmed block is also filed in the index stats reads'
+    );
     assert.equal(
         await redis.exists(`${COIN}:shares:round100`),
         0,
@@ -374,6 +379,11 @@ test('an orphan returns its shares to the current round', async (t) => {
 
     assert.equal(await redis.exists(`${COIN}:balances`), 0, 'nothing credited');
     assert.equal(await redis.sCard(`${COIN}:blocksKicked`), 1);
+    assert.equal(
+        await redis.exists(`${COIN}:blocksConfirmedRecent`),
+        0,
+        'an orphan never reaches the confirmed index'
+    );
     assert.equal(
         Number(
             await redis.hGet(`${COIN}:shares:roundCurrent`, `${WALLET_A}.rig1`)

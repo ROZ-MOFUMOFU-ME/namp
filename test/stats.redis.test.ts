@@ -274,3 +274,70 @@ test('an ethash coin gets hash-counted hashrate instead of a crash', async (t) =
         if (leftover.length) await redis.del(leftover);
     }
 });
+
+test('confirmed blocks come from the capped index, their count from the set', async (t) => {
+    if (!available) return t.skip(`no Redis on ${HOST}:${PORT}`);
+    // blocksConfirmed only grows; reading all of it every tick is what moved
+    // terabytes a week to every pool host.
+    const BIG_COIN = 'recentstatstest';
+    const clearBigCoin = async () => {
+        const keys = await redis.keys(`${BIG_COIN}:*`);
+        if (keys.length) await redis.del(keys);
+    };
+    await clearBigCoin();
+    const block = (height: number) =>
+        `hash${height}:tx${height}:${height}:Alice.rig1:${1000 + height}`;
+    await redis.sAdd(
+        `${BIG_COIN}:blocksConfirmed`,
+        Array.from({ length: 60 }, (_, i) => block(i + 1))
+    );
+
+    const bigStats: any = new (Stats as any)(
+        silentLogger,
+        {
+            redis: { host: HOST, port: PORT },
+            website: {
+                stats: { hashrateWindow: WINDOW, historicalRetention: 3600 }
+            }
+        },
+        {
+            [BIG_COIN]: {
+                coin: {
+                    name: BIG_COIN,
+                    symbol: 'big',
+                    algorithm: 'sha256',
+                    blockTime: 60
+                },
+                redis: { host: HOST, port: PORT }
+            }
+        }
+    );
+    try {
+        await new Promise<void>((resolve) => bigStats.getGlobalStats(resolve));
+        let pool = bigStats.stats.pools[BIG_COIN];
+        assert.equal(pool.blocks.confirmed, 60);
+        assert.equal(pool.confirmed.blocks.length, 50);
+        assert.equal(pool.confirmed.blocks[0], block(60), 'newest first');
+        assert.equal(pool.confirmed.blocks[49], block(11));
+
+        // Later ticks read the index alone: a block filed there shows up,
+        // one put only in the set does not, as the set is not read again.
+        await redis.zAdd(`${BIG_COIN}:blocksConfirmedRecent`, {
+            score: 61,
+            value: block(61)
+        });
+        await redis.sAdd(`${BIG_COIN}:blocksConfirmed`, block(62));
+        await new Promise<void>((resolve) => bigStats.getGlobalStats(resolve));
+        pool = bigStats.stats.pools[BIG_COIN];
+        assert.equal(pool.confirmed.blocks[0], block(61));
+        assert.equal(pool.confirmed.blocks.length, 50);
+        assert.equal(
+            pool.blocks.confirmed,
+            61,
+            'the count still comes from the set'
+        );
+    } finally {
+        await bigStats.shutdown();
+        await clearBigCoin();
+    }
+});

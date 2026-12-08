@@ -1,5 +1,9 @@
 import daemonModule from './daemon.ts';
-import { createRedisClient } from './redisUtil.ts';
+import {
+    createRedisClient,
+    execCommands,
+    recentConfirmedCommands
+} from './redisUtil.ts';
 import { pplnsPercents, parsePplnsEntry } from './pplnsLogic.ts';
 import type { Logger } from './logUtil.ts';
 
@@ -467,6 +471,11 @@ function SetupForPool(
                 `${coin}:blocks${resolution.kind === 'confirmed' ? 'Confirmed' : 'Kicked'}`,
                 entry
             );
+            if (resolution.kind === 'confirmed')
+                await execCommands(
+                    redisClient,
+                    recentConfirmedCommands(coin, [entry])
+                );
             await redisClient.hDel(`${coin}:blocksPendingConfirms`, blockHash);
         }
     }

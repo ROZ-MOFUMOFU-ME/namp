@@ -87,3 +87,56 @@ export function flatRepliesToObject(reply: string[]): Record<string, string> {
     }
     return obj;
 }
+
+/*
+ * <coin>:blocksConfirmed only ever grows (VBC passed 100,000 members, Susucoin
+ * 380,000), yet stats shows just the newest few. Reading the whole set on
+ * every stats tick moved terabytes a week from the shared Redis to each pool
+ * host, so confirmed blocks are also filed in a height-scored index trimmed
+ * to the newest RECENT_CONFIRMED, and stats reads that instead.
+ */
+export const RECENT_CONFIRMED = 50;
+
+export function recentConfirmedKey(coin: string) {
+    return coin + ':blocksConfirmedRecent';
+}
+
+/* Block keys carry the height in their third field ("hash:tx:height:..."). */
+function blockHeight(serialized: string) {
+    return parseInt(serialized.split(':')[2], 10) || 0;
+}
+
+/* The commands that file confirmed blocks in the index and trim it. */
+export function recentConfirmedCommands(coin: string, blocks: string[]) {
+    if (!blocks.length) return [];
+    const key = recentConfirmedKey(coin);
+    return [
+        [
+            'zadd',
+            key,
+            ...blocks.flatMap((block) => [blockHeight(block), block])
+        ],
+        ['zremrangebyrank', key, 0, -(RECENT_CONFIRMED + 1)]
+    ];
+}
+
+/**
+ * Merge the newest blocks of the full set into the index. Stats does this
+ * once per process, so blocks the payment processor never filed (a pool that
+ * ran before the index existed, or a paying host still on an older version)
+ * show up by the next restart at the latest. SSCAN keeps each reply small,
+ * and two hosts doing this at once only add the same members twice.
+ */
+export async function fillRecentConfirmed(client: RedisClient, coin: string) {
+    let newest: string[] = [];
+    for await (const members of client.sScanIterator(
+        coin + ':blocksConfirmed',
+        { COUNT: 10000 }
+    )) {
+        newest = newest
+            .concat(members)
+            .sort((a, b) => blockHeight(b) - blockHeight(a))
+            .slice(0, RECENT_CONFIRMED);
+    }
+    await execCommands(client, recentConfirmedCommands(coin, newest));
+}

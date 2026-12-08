@@ -1,5 +1,9 @@
 import fs from 'fs';
-import { createRedisClient, execCommands } from './redisUtil.ts';
+import {
+    createRedisClient,
+    execCommands,
+    recentConfirmedCommands
+} from './redisUtil.ts';
 import {
     dppsRateScalar,
     emaNext,
@@ -3629,6 +3633,7 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                     }
 
                     const movePendingCommands: any = [];
+                    const confirmedBlocks: string[] = [];
                     const roundsToDelete: any = [];
                     const orphanMergeCommands: any = [];
 
@@ -3709,6 +3714,7 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                                     coin + ':blocksConfirmed',
                                     r.serialized
                                 ]);
+                                confirmedBlocks.push(r.serialized);
                                 roundsToDelete.push(
                                     coin + ':shares:round' + r.height
                                 );
@@ -3722,6 +3728,10 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                                 return;
                         }
                     });
+
+                    movePendingCommands.push(
+                        ...recentConfirmedCommands(coin, confirmedBlocks)
+                    );
 
                     let finalRedisCommands: any = [];
 

@@ -1,7 +1,12 @@
 import async from 'async';
 import algos, { isEthashAlgorithm } from './algoProperties.ts';
 import type { Logger } from './logUtil.ts';
-import { createRedisClient } from './redisUtil.ts';
+import {
+    createRedisClient,
+    fillRecentConfirmed,
+    recentConfirmedKey,
+    RECENT_CONFIRMED
+} from './redisUtil.ts';
 import { parsePriceHash } from './priceProviders.ts';
 import {
     sortObjectByProperty,
@@ -436,6 +441,24 @@ export default function (
         );
     };
 
+    // Once per coin and process; a failure is logged and retried next tick.
+    const recentReady: Record<string, Promise<void>> = {};
+    function ensureRecent(client: any, coin: string) {
+        if (!recentReady[coin])
+            recentReady[coin] = fillRecentConfirmed(client.client, coin).catch(
+                function (err: any) {
+                    delete recentReady[coin];
+                    logger.error(
+                        logSystem,
+                        coin,
+                        'could not index the recent confirmed blocks: ' +
+                            JSON.stringify(err.message)
+                    );
+                }
+            );
+        return recentReady[coin];
+    }
+
     this.getGlobalStats = function (callback: () => void) {
         const statGatherTime = (Date.now() / 1000) | 0;
 
@@ -467,7 +490,12 @@ export default function (
                         .sCard(coin + ':blocksConfirmed')
                         .sCard(coin + ':blocksKicked')
                         .sMembers(coin + ':blocksPending')
-                        .sMembers(coin + ':blocksConfirmed')
+                        .zRange(
+                            recentConfirmedKey(coin),
+                            0,
+                            RECENT_CONFIRMED - 1,
+                            { REV: true }
+                        )
                         .hGetAll(coin + ':shares:roundCurrent')
                         .hGetAll(coin + ':blocksPendingConfirms')
                         .zRange(coin + ':payments', -100, -1)
@@ -483,8 +511,16 @@ export default function (
                         .hGetAll(coin + ':smpps:stats');
                 });
 
-                multi
-                    .exec()
+                // The MULTI is only sent on exec(), so the index it reads is
+                // filled first on the first run.
+                Promise.all(
+                    client.coins.map(function (coin: string) {
+                        return ensureRecent(client, coin);
+                    })
+                )
+                    .then(function () {
+                        return multi.exec();
+                    })
                     .catch(function (err: any) {
                         logger.error(
                             logSystem,
@@ -594,11 +630,9 @@ export default function (
                                         blocks: replies[i + 6].sort(sortBlocks),
                                         confirms: replies[i + 9] || {}
                                     },
-                                    /* show last 50 found blocks */
+                                    /* the newest confirmed blocks, from the index */
                                     confirmed: {
-                                        blocks: replies[i + 7]
-                                            .sort(sortBlocks)
-                                            .slice(0, 50)
+                                        blocks: replies[i + 7].sort(sortBlocks)
                                     },
                                     payments: [],
                                     currentRoundShares: replies[i + 8] || {},
