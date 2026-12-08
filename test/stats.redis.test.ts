@@ -3,6 +3,13 @@ import assert from 'node:assert/strict';
 import { createClient } from 'redis';
 
 import Stats from '../src/stats.ts';
+import {
+    PENDING_BLOCKS_SCRIPT,
+    readPendingBlocks,
+    readShareWindow,
+    RECENT_PENDING,
+    SHARE_WINDOW_SCRIPT
+} from '../src/statsUtil.ts';
 
 /*
  * Integration tests for stats.getGlobalStats against a real Redis.
@@ -82,6 +89,7 @@ before(async () => {
         'hashA:txA:10:Alice.rig1:1111',
         'hashB:txB:12:Bob.rig1:2222'
     ]);
+    await redis.hSet(`${COIN}:blocksPendingConfirms`, { hashA: '3' });
     await redis.sAdd(`${COIN}:blocksConfirmed`, [
         'hashC:txC:5:Alice.rig1:3333'
     ]);
@@ -200,6 +208,7 @@ test('carries the daemon stats and block sets through', (t) => {
         'hashB:txB:12:Bob.rig1:2222',
         'hashA:txA:10:Alice.rig1:1111'
     ]);
+    assert.deepEqual(pool.pending.confirms, { hashA: '3' });
 });
 
 test('summarises the current round and PPLNT times', (t) => {
@@ -340,4 +349,262 @@ test('confirmed blocks come from the capped index, their count from the set', as
         await bigStats.shutdown();
         await clearBigCoin();
     }
+});
+
+/* How stats summed the window before SHARE_WINDOW_SCRIPT, kept as the
+   reference the script has to match. */
+function oldWindowSums(entries: string[]) {
+    const workers: Record<string, any> = {};
+    const miners: Record<string, any> = {};
+    let shares = 0;
+    for (const ins of entries) {
+        const parts = ins.split(':');
+        const workerShares = parseFloat(parts[0]);
+        const miner = parts[1].split('.')[0];
+        const worker = parts[1];
+        const diff = Math.round(Number(parts[0]) * 8192);
+        if (workerShares > 0) {
+            shares += workerShares;
+            if (worker in workers) {
+                workers[worker].shares += workerShares;
+                workers[worker].diff = diff;
+            } else {
+                workers[worker] = {
+                    diff,
+                    shares: workerShares,
+                    invalidshares: 0
+                };
+            }
+            if (miner in miners) miners[miner].shares += workerShares;
+            else miners[miner] = { shares: workerShares, invalidshares: 0 };
+        } else {
+            if (worker in workers) {
+                workers[worker].invalidshares -= workerShares;
+                workers[worker].diff = diff;
+            } else {
+                workers[worker] = {
+                    diff,
+                    shares: 0,
+                    invalidshares: -workerShares
+                };
+            }
+            if (miner in miners) miners[miner].invalidshares -= workerShares;
+            else miners[miner] = { shares: 0, invalidshares: -workerShares };
+        }
+    }
+    return { shares, workers, miners };
+}
+
+test('the window is summed inside Redis to the same numbers, and every reply lands in its place', async (t) => {
+    if (!available) return t.skip(`no Redis on ${HOST}:${PORT}`);
+    // An ethash coin with fractional and huge diffs, invalid shares, a
+    // worker with no dot and one with two, and a worker whose shares are
+    // all invalid. The other keys check the reply offsets after the two
+    // scripts replaced three commands.
+    const SUM_COIN = 'windowstatstest';
+    const clearSumCoin = async () => {
+        const keys = await redis.keys(`${SUM_COIN}:*`);
+        if (keys.length) await redis.del(keys);
+    };
+    await clearSumCoin();
+    const now = (Date.now() / 1000) | 0;
+    const names = [
+        '0xAlice.rig1',
+        '0xAlice.rig2',
+        '0xBob.rig1',
+        'Carol',
+        'Dave.rig.a',
+        'Erin.rig1'
+    ];
+    const diffs = [
+        2000000000, 44000000000, 0.1, 1e-7, 0.000123, 99000000000, 3.3,
+        -2000000000, -0.25
+    ];
+    const entries: Array<{ score: number; value: string }> = [];
+    for (let i = 0; i < 400; i++) {
+        entries.push({
+            score: now - (i % 500),
+            value: `${diffs[(i * 7) % diffs.length]}:${names[i % names.length]}:${1000000 + i}`
+        });
+    }
+    entries.push({ score: now - 3, value: '-44000000000:Frank.rig1:1' });
+    entries.push({ score: now - 2, value: '-0.5:Frank.rig1:2' });
+    for (let i = 0; i < 20; i++) {
+        entries.push({
+            score: now - WINDOW - 100,
+            value: `5:Stale.rig${i}:${i}`
+        });
+    }
+    await redis.zAdd(`${SUM_COIN}:hashrate`, entries);
+    const inWindow = await redis.zRangeByScore(
+        `${SUM_COIN}:hashrate`,
+        now - WINDOW,
+        '+inf'
+    );
+    const expected = oldWindowSums(inWindow);
+
+    const blocks = (height: number) =>
+        `hash${height}:tx${height}:${height}:0xAlice.rig1:${2000 + height}`;
+    await redis.sAdd(
+        `${SUM_COIN}:blocksPending`,
+        Array.from({ length: 230 }, (_, i) => blocks(i + 1))
+    );
+    const confirms: Record<string, string> = { hashGone: '99' };
+    for (let h = 1; h <= 230; h++) confirms[`hash${h}`] = String(h % 7);
+    await redis.hSet(`${SUM_COIN}:blocksPendingConfirms`, confirms);
+    await redis.hSet(`${SUM_COIN}:shares:roundCurrent`, {
+        '0xAlice.rig1': '16'
+    });
+    await redis.hSet(`${SUM_COIN}:shares:timesCurrent`, {
+        '0xAlice.rig1': '300'
+    });
+    await redis.zAdd(`${SUM_COIN}:payments`, {
+        score: 1,
+        value: JSON.stringify({ time: 1, paid: 5 })
+    });
+    await redis.hSet(`${SUM_COIN}:pps:stats`, { float: '1.5', paused: '1' });
+    await redis.hSet(`${SUM_COIN}:walletBalance`, {
+        balance: '42.5',
+        time: '1'
+    });
+    await redis.hSet(`${SUM_COIN}:smpps:stats`, {
+        budget: '3',
+        paidTotal: '4',
+        paused: '1'
+    });
+
+    const sumStats: any = new (Stats as any)(
+        silentLogger,
+        {
+            redis: { host: HOST, port: PORT },
+            website: {
+                stats: { hashrateWindow: WINDOW, historicalRetention: 3600 }
+            }
+        },
+        {
+            [SUM_COIN]: {
+                coin: {
+                    name: SUM_COIN,
+                    symbol: 'vbc',
+                    algorithm: 'ethash',
+                    blockTime: 12
+                },
+                redis: { host: HOST, port: PORT }
+            }
+        }
+    );
+    try {
+        await new Promise<void>((resolve) => sumStats.getGlobalStats(resolve));
+        const pool = sumStats.stats.pools[SUM_COIN];
+
+        // The same doubles, not merely close ones.
+        assert.equal(pool.hashrate, (1 * expected.shares) / WINDOW);
+        assert.deepEqual(
+            Object.keys(pool.workers).sort(),
+            Object.keys(expected.workers).sort()
+        );
+        for (const [name, w] of Object.entries<any>(expected.workers)) {
+            assert.equal(pool.workers[name].shares, w.shares, name);
+            assert.equal(
+                pool.workers[name].invalidshares,
+                w.invalidshares,
+                name
+            );
+            assert.equal(pool.workers[name].diff, w.diff, name);
+        }
+        assert.deepEqual(
+            Object.keys(pool.miners).sort(),
+            Object.keys(expected.miners).sort()
+        );
+        for (const [name, m] of Object.entries<any>(expected.miners)) {
+            assert.equal(pool.miners[name].shares, m.shares, name);
+            assert.equal(
+                pool.miners[name].invalidshares,
+                m.invalidshares,
+                name
+            );
+        }
+        assert.equal(pool.workers['Frank.rig1'].shares, 0);
+        assert.equal(pool.workers['Frank.rig1'].invalidshares, 44000000000.5);
+        assert.ok(pool.miners.Dave, 'a miner is the name before the first dot');
+        assert.ok(pool.miners.Carol, 'a name without a dot is its own miner');
+
+        // Pending: the newest RECENT_PENDING, with their confirmations only.
+        assert.equal(pool.blocks.pending, 230, 'the count comes from the set');
+        assert.equal(pool.pending.blocks.length, RECENT_PENDING);
+        assert.equal(pool.pending.blocks[0], blocks(230));
+        assert.equal(
+            pool.pending.blocks[RECENT_PENDING - 1],
+            blocks(230 - RECENT_PENDING + 1)
+        );
+        assert.equal(Object.keys(pool.pending.confirms).length, RECENT_PENDING);
+        assert.equal(pool.pending.confirms.hash230, String(230 % 7));
+        assert.equal(pool.pending.confirms.hash1, undefined);
+        assert.equal(pool.pending.confirms.hashGone, undefined);
+
+        // The replies after the two scripts.
+        assert.equal(pool.workers['0xAlice.rig1'].currRoundShares, 16);
+        assert.equal(pool.maxRoundTime, 300);
+        assert.deepEqual(pool.payments, [{ time: 1, paid: 5 }]);
+        assert.equal(pool.pps.float, 1.5);
+        assert.equal(pool.pps.paused, 1);
+        assert.equal(pool.walletBalance, 42.5);
+        assert.equal(pool.smpps.budget, 3);
+        assert.equal(pool.smpps.paidTotal, 4);
+        assert.equal(pool.smpps.paused, 1);
+    } finally {
+        await sumStats.shutdown();
+        await clearSumCoin();
+    }
+});
+
+test('the scripts skip entries they cannot read', async (t) => {
+    if (!available) return t.skip(`no Redis on ${HOST}:${PORT}`);
+    const key = 'oddentriestest:hashrate';
+    await redis.del(key);
+    await redis.zAdd(key, [
+        { score: 1, value: 'garbage' },
+        { score: 2, value: 'abc:bad.rig:1' },
+        { score: 3, value: 'nan:bad.rig:2' },
+        { score: 4, value: '5:solo:3' },
+        { score: 5, value: '2:solo' },
+        { score: 6, value: '0:zero.rig:4' }
+    ]);
+    const sums = readShareWindow(
+        await redis.eval(SHARE_WINDOW_SCRIPT, {
+            keys: [key],
+            arguments: ['0']
+        })
+    );
+    await redis.del(key);
+    assert.equal(sums.shares, 7);
+    assert.deepEqual(sums.workers, [
+        { name: 'solo', shares: 7, invalidshares: 0, diff: 2 * 8192 },
+        { name: 'zero.rig', shares: 0, invalidshares: 0, diff: 0 }
+    ]);
+    assert.deepEqual(sums.miners, [
+        { name: 'solo', shares: 7, invalidshares: 0 },
+        { name: 'zero', shares: 0, invalidshares: 0 }
+    ]);
+
+    const pendingKey = 'oddentriestest:blocksPending';
+    const confirmsKey = 'oddentriestest:blocksPendingConfirms';
+    await redis.del([pendingKey, confirmsKey]);
+    await redis.sAdd(pendingKey, ['a:t:5:w', 'b:t:9:w', 'nocolon', 'c:t:x:w']);
+    await redis.hSet(confirmsKey, { b: '4' });
+    const pending = readPendingBlocks(
+        await redis.eval(PENDING_BLOCKS_SCRIPT, {
+            keys: [pendingKey, confirmsKey],
+            arguments: ['1']
+        })
+    );
+    const empty = readPendingBlocks(
+        await redis.eval(PENDING_BLOCKS_SCRIPT, {
+            keys: ['oddentriestest:none', confirmsKey],
+            arguments: ['1']
+        })
+    );
+    await redis.del([pendingKey, confirmsKey]);
+    assert.deepEqual(pending, { blocks: ['b:t:9:w'], confirms: { b: '4' } });
+    assert.deepEqual(empty, { blocks: [], confirms: {} });
 });

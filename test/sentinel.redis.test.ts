@@ -14,6 +14,12 @@ import {
     redisKey,
     SENTINEL_RETRY_MS
 } from '../src/redisUtil.ts';
+import {
+    PENDING_BLOCKS_SCRIPT,
+    readPendingBlocks,
+    readShareWindow,
+    SHARE_WINDOW_SCRIPT
+} from '../src/statsUtil.ts';
 
 /*
  * redis.sentinel: the client asks Sentinel for the master, maps the address
@@ -201,6 +207,59 @@ test('configs are told apart by Sentinel master, not by host and port', () => {
     assert.equal(redisKey({ host: 'h', port: 1 }), 'h:1');
     assert.equal(describeRedis(a), `Sentinel master ${NAME}`);
 });
+
+test(
+    'the stats scripts run in a MULTI on the Sentinel client',
+    { skip: !hasRedis && 'no redis-server installed' },
+    async () => {
+        const client: any = createRedisClient(
+            clientConfig(sentinelPorts.slice(0, 2)),
+            () => {}
+        );
+        try {
+            await client.zAdd('namptest:hashrate', [
+                { score: 100, value: '4:Alice.rig1:1' },
+                { score: 101, value: '-2:Alice.rig1:2' }
+            ]);
+            await client.sAdd('namptest:blocksPending', 'h1:t1:7:Alice.rig1:1');
+            await client.hSet('namptest:blocksPendingConfirms', { h1: '5' });
+            const replies = await client
+                .multi()
+                .zRemRangeByScore('namptest:hashrate', '-inf', '(100')
+                .eval(SHARE_WINDOW_SCRIPT, {
+                    keys: ['namptest:hashrate'],
+                    arguments: ['100']
+                })
+                .eval(PENDING_BLOCKS_SCRIPT, {
+                    keys: [
+                        'namptest:blocksPending',
+                        'namptest:blocksPendingConfirms'
+                    ],
+                    arguments: ['200']
+                })
+                .exec();
+            assert.deepEqual(readShareWindow(replies[1]).workers, [
+                {
+                    name: 'Alice.rig1',
+                    shares: 4,
+                    invalidshares: 2,
+                    diff: -16384
+                }
+            ]);
+            assert.deepEqual(readPendingBlocks(replies[2]), {
+                blocks: ['h1:t1:7:Alice.rig1:1'],
+                confirms: { h1: '5' }
+            });
+        } finally {
+            await client.del([
+                'namptest:hashrate',
+                'namptest:blocksPending',
+                'namptest:blocksPendingConfirms'
+            ]);
+            await client.close();
+        }
+    }
+);
 
 test(
     'follows the master through a failover',

@@ -15,7 +15,12 @@ import {
     readableSeconds,
     readableHashRateString,
     sortBlocks,
-    sortWorkersByHashrate
+    sortWorkersByHashrate,
+    SHARE_WINDOW_SCRIPT,
+    readShareWindow,
+    PENDING_BLOCKS_SCRIPT,
+    readPendingBlocks,
+    RECENT_PENDING
 } from './statsUtil.ts';
 
 export default function (
@@ -470,9 +475,9 @@ export default function (
                         portalConfig.website.stats.hashrateWindow) |
                     0
                 ).toString();
-                /* 13 commands per coin; the reply offsets (i + 0 .. i + 12)
+                /* 14 commands per coin; the reply offsets (i + 0 .. i + 13)
                    below depend on this exact order */
-                const commandsPerCoin = 15;
+                const commandsPerCoin = 14;
 
                 const multi = client.client.multi();
                 client.coins.forEach(function (coin: any) {
@@ -482,12 +487,23 @@ export default function (
                             '-inf',
                             '(' + windowTime
                         )
-                        .zRangeByScore(coin + ':hashrate', windowTime, '+inf')
+                        // i+1: the window, summed per worker inside Redis
+                        .eval(SHARE_WINDOW_SCRIPT, {
+                            keys: [coin + ':hashrate'],
+                            arguments: [windowTime]
+                        })
                         .hGetAll(coin + ':stats')
                         .sCard(coin + ':blocksPending')
                         .sCard(coin + ':blocksConfirmed')
                         .sCard(coin + ':blocksKicked')
-                        .sMembers(coin + ':blocksPending')
+                        // i+6: the newest pending blocks and their confirmations
+                        .eval(PENDING_BLOCKS_SCRIPT, {
+                            keys: [
+                                coin + ':blocksPending',
+                                coin + ':blocksPendingConfirms'
+                            ],
+                            arguments: [String(RECENT_PENDING)]
+                        })
                         .zRange(
                             recentConfirmedKey(coin),
                             0,
@@ -495,16 +511,15 @@ export default function (
                             { REV: true }
                         )
                         .hGetAll(coin + ':shares:roundCurrent')
-                        .hGetAll(coin + ':blocksPendingConfirms')
                         .zRange(coin + ':payments', -100, -1)
                         .hGetAll(coin + ':shares:timesCurrent')
-                        // i+12: PPS accrual stats (float/paused/accruedTotal/
+                        // i+11: PPS accrual stats (float/paused/accruedTotal/
                         // sharePPS); empty hash for non-PPS coins.
                         .hGetAll(coin + ':pps:stats')
-                        // i+13: wallet balance snapshot ({balance,time}) from the
+                        // i+12: wallet balance snapshot ({balance,time}) from the
                         // optional balanceLog module; empty hash when disabled.
                         .hGetAll(coin + ':walletBalance')
-                        // i+14: SMPPS-family ledger stats (budget/paidTotal/paused/
+                        // i+13: SMPPS-family ledger stats (budget/paidTotal/paused/
                         // mode); empty hash for non-smpps/esmpps coins.
                         .hGetAll(coin + ':smpps:stats');
                 });
@@ -572,7 +587,9 @@ export default function (
                                     ].coin.symbol.toUpperCase(),
                                     algorithm:
                                         poolConfigs[coinName].coin.algorithm,
-                                    hashrates: replies[i + 1],
+                                    shareWindow: readShareWindow(
+                                        replies[i + 1]
+                                    ),
                                     poolStats: {
                                         validShares: replies[i + 2]
                                             ? replies[i + 2].validShares || 0
@@ -623,30 +640,28 @@ export default function (
                                         confirmed: replies[i + 4],
                                         orphaned: replies[i + 5]
                                     },
-                                    /* show all pending blocks */
-                                    pending: {
-                                        blocks: replies[i + 6].sort(sortBlocks),
-                                        confirms: replies[i + 9] || {}
-                                    },
+                                    /* the newest pending blocks (all of them
+                                       unless maturing stalls) */
+                                    pending: readPendingBlocks(replies[i + 6]),
                                     /* the newest confirmed blocks, from the index */
                                     confirmed: {
                                         blocks: replies[i + 7].sort(sortBlocks)
                                     },
                                     payments: [],
                                     currentRoundShares: replies[i + 8] || {},
-                                    currentRoundTimes: replies[i + 11] || {},
+                                    currentRoundTimes: replies[i + 10] || {},
                                     maxRoundTime: 0,
                                     shareCount: 0
                                 };
                                 for (
-                                    let j = replies[i + 10].length;
+                                    let j = replies[i + 9].length;
                                     j > 0;
                                     j--
                                 ) {
                                     let jsonObj: any;
                                     try {
                                         jsonObj = JSON.parse(
-                                            replies[i + 10][j - 1]
+                                            replies[i + 9][j - 1]
                                         );
                                     } catch (e) {
                                         jsonObj = null;
@@ -662,7 +677,7 @@ export default function (
                                 // dpps, also the dynamic rate scalar and smoothed
                                 // realized luck. Zero for other modes. Liability =
                                 // live balances total, already surfaced via balances.
-                                const ppsReply = replies[i + 12] || {};
+                                const ppsReply = replies[i + 11] || {};
                                 coinStats.pps = {
                                     mode:
                                         (
@@ -680,9 +695,9 @@ export default function (
                                     realizedLuck:
                                         parseFloat(ppsReply.realizedLuck) || 0
                                 };
-                                // i+13: latest wallet balance (optional balanceLog
+                                // i+12: latest wallet balance (optional balanceLog
                                 // module); null when balance logging is disabled.
-                                const balanceReply = replies[i + 13] || {};
+                                const balanceReply = replies[i + 12] || {};
                                 coinStats.walletBalance =
                                     balanceReply.balance != null
                                         ? parseFloat(balanceReply.balance) || 0
@@ -692,7 +707,7 @@ export default function (
                                 // yet released; paidTotal = lifetime released;
                                 // paused = minFloat kill-switch. Zero/empty for
                                 // other modes.
-                                const smppsReply = replies[i + 14] || {};
+                                const smppsReply = replies[i + 13] || {};
                                 coinStats.smpps = {
                                     mode:
                                         (
@@ -740,94 +755,40 @@ export default function (
 
                 Object.keys(allCoinStats).forEach(function (coin) {
                     const coinStats = allCoinStats[coin];
+                    // The window comes summed per worker and per miner from
+                    // SHARE_WINDOW_SCRIPT; invalid shares are kept apart.
+                    const sums = coinStats.shareWindow;
                     coinStats.workers = {};
                     coinStats.miners = {};
-                    coinStats.shares = 0;
-                    coinStats.hashrates.forEach(function (ins: any) {
-                        const parts = ins.split(':');
-                        const workerShares = parseFloat(parts[0]);
-                        const miner = parts[1].split('.')[0];
-                        const worker = parts[1];
-                        const diff = Math.round(parts[0] * 8192);
-                        if (workerShares > 0) {
-                            coinStats.shares += workerShares;
-                            // build worker stats
-                            if (worker in coinStats.workers) {
-                                coinStats.workers[worker].shares +=
-                                    workerShares;
-                                coinStats.workers[worker].diff = diff;
-                            } else {
-                                coinStats.workers[worker] = {
-                                    name: worker,
-                                    diff: diff,
-                                    shares: workerShares,
-                                    invalidshares: 0,
-                                    currRoundShares: 0,
-                                    currRoundTime: 0,
-                                    hashrate: null,
-                                    hashrateString: null,
-                                    luckDays: null,
-                                    luckHours: null,
-                                    paid: 0,
-                                    balance: 0
-                                };
-                            }
-                            // build miner stats
-                            if (miner in coinStats.miners) {
-                                coinStats.miners[miner].shares += workerShares;
-                            } else {
-                                coinStats.miners[miner] = {
-                                    name: miner,
-                                    shares: workerShares,
-                                    invalidshares: 0,
-                                    currRoundShares: 0,
-                                    currRoundTime: 0,
-                                    hashrate: null,
-                                    hashrateString: null,
-                                    luckDays: null,
-                                    luckHours: null
-                                };
-                            }
-                        } else {
-                            // build worker stats
-                            if (worker in coinStats.workers) {
-                                coinStats.workers[worker].invalidshares -=
-                                    workerShares; // workerShares is negative number!
-                                coinStats.workers[worker].diff = diff;
-                            } else {
-                                coinStats.workers[worker] = {
-                                    name: worker,
-                                    diff: diff,
-                                    shares: 0,
-                                    invalidshares: -workerShares,
-                                    currRoundShares: 0,
-                                    currRoundTime: 0,
-                                    hashrate: null,
-                                    hashrateString: null,
-                                    luckDays: null,
-                                    luckHours: null,
-                                    paid: 0,
-                                    balance: 0
-                                };
-                            }
-                            // build miner stats
-                            if (miner in coinStats.miners) {
-                                coinStats.miners[miner].invalidshares -=
-                                    workerShares; // workerShares is negative number!
-                            } else {
-                                coinStats.miners[miner] = {
-                                    name: miner,
-                                    shares: 0,
-                                    invalidshares: -workerShares,
-                                    currRoundShares: 0,
-                                    currRoundTime: 0,
-                                    hashrate: null,
-                                    hashrateString: null,
-                                    luckDays: null,
-                                    luckHours: null
-                                };
-                            }
-                        }
+                    coinStats.shares = sums.shares;
+                    sums.workers.forEach(function (w: any) {
+                        coinStats.workers[w.name] = {
+                            name: w.name,
+                            diff: w.diff,
+                            shares: w.shares,
+                            invalidshares: w.invalidshares,
+                            currRoundShares: 0,
+                            currRoundTime: 0,
+                            hashrate: null,
+                            hashrateString: null,
+                            luckDays: null,
+                            luckHours: null,
+                            paid: 0,
+                            balance: 0
+                        };
+                    });
+                    sums.miners.forEach(function (m: any) {
+                        coinStats.miners[m.name] = {
+                            name: m.name,
+                            shares: m.shares,
+                            invalidshares: m.invalidshares,
+                            currRoundShares: 0,
+                            currRoundTime: 0,
+                            hashrate: null,
+                            hashrateString: null,
+                            luckDays: null,
+                            luckHours: null
+                        };
                     });
 
                     // sort miners
@@ -987,7 +948,7 @@ export default function (
                         false
                     );
 
-                    delete coinStats.hashrates;
+                    delete coinStats.shareWindow;
                     delete coinStats.shares;
                 });
 

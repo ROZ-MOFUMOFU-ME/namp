@@ -5,6 +5,17 @@ generated commit list, this file the summary.
 
 ## Unreleased
 
+- Stats no longer reads the whole share window and the whole pending set
+  on every update. The window holds one entry per share (about 150 per
+  connection in 10 minutes at a 4-second share target), so its read grew
+  with every rig on the pool: about 120 KB per update for 10 connections,
+  from the shared Redis to every pool host every 30 seconds. A Lua script
+  now sums the window per worker and per miner inside Redis and sends back
+  the sums, about 1 KB for the same 10 connections; the sums are the same
+  numbers as before. A second script returns the pending blocks with the
+  confirmations of those blocks only, capped to the newest 200; the pending
+  set normally holds far fewer, so the cap only matters when blocks stop
+  maturing, and the pending count still comes from the full set.
 - A pool can follow a Redis master that Sentinel moves. With
   `redis.sentinel` (`name`, `nodes`, and optionally `addressMap` and
   `password`) a pool asks Sentinel for the master, moves to the new one on
