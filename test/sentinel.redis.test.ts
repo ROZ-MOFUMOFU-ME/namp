@@ -31,6 +31,13 @@ const NAME = 'namptest';
 const PRIVATE = '127.0.0.2';
 const PUBLIC = '127.0.0.1';
 const hasRedis = spawnSync('redis-server', ['--version']).status === 0;
+// CI installs redis-server for these tests: there they must not pass by
+// skipping.
+if (!hasRedis && process.env.CI) {
+    throw new Error(
+        'no redis-server installed; CI installs it for these tests'
+    );
+}
 
 const procs: ChildProcess[] = [];
 let dir = '';

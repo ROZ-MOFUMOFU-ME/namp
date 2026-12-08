@@ -60,6 +60,16 @@ jobs:
                   node-version: ${{ matrix.node-version }}
                   cache: npm
             - run: npm ci
+            - name: Install redis-server for the Sentinel tests
+              # The Sentinel and password tests start their own redis-server
+              # and Sentinel processes. redis-tools ships the server binary
+              # as redis-check-rdb; the redis-server package only adds the
+              # link and a service of its own.
+              run: |
+                  sudo apt-get update -qq
+                  sudo apt-get install -y -qq --no-install-recommends redis-tools
+                  sudo ln -sf "$(command -v redis-check-rdb)" /usr/local/bin/redis-server
+                  redis-server --version
             - name: Check config files parse
               run: npm run check:config
             - name: Run the workspace test suites
