@@ -4,7 +4,8 @@
     "cliPort": 17117,
     "clustering": { "enabled": true, "forks": "auto" },
     "defaultPoolConfigs": {
-        "blockRefreshInterval": 500,
+        // Left out: every fifth of the coin's block time, 1 to 5 s (Ethash: 500 ms)
+        // "blockRefreshInterval": 500,
         "jobRebroadcastTimeout": 55,
         "connectionTimeout": 600,
         "emitInvalidBlockHashes": false,

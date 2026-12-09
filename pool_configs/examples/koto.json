@@ -127,8 +127,9 @@
 
     "p2p": {
         "enabled": true,
-        "host": "127.0.0.1",
-        "port": 8433,
+        // host: the first daemon's; port: the one that daemon listens on
+        // "host": "127.0.0.1",
+        // "port": 8433,
         "disableTransactions": true
     },
     "_comment_address": "a transparent address to send coinbase rewards to and to transfer to zAddress.",

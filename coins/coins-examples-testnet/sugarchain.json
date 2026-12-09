@@ -5,11 +5,8 @@
 
     "peerMagic": "9feb4b9d",
     "peerMagicTestnet": "b0119070",
-    "blockTime": 5,
-
-    "getInfo": false,
-    "noNetworkInfo": false,
-    "noGetnetworkhashps": true,
+    // Measured from the chain at start; uncomment to fix it:
+    // "blockTime": 5,
 
     "explorer": {
         "txURL": "https://sugarchain.org/esplora-testnet/tx/",

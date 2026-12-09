@@ -13,6 +13,7 @@ import ProfitSwitch from './profitSwitch.ts';
 import PriceFeed from './priceFeed.ts';
 import BalanceLogger from './balanceLogger.ts';
 import algos, { isEthashAlgorithm } from './algoProperties.ts';
+import { resolveAutoSettings } from './autoConfig.ts';
 import jsonMinify from 'node-json-minify';
 
 // Set JSON.minify for backward compatibility
@@ -139,6 +140,9 @@ async function init() {
     }
 
     poolConfigs = buildPoolConfigs();
+    // Block time, polling interval, p2p port and daemon compatibility flags
+    // left out of the configs, worked out before anything is forked
+    await resolveAutoSettings(poolConfigs, logger);
     spawnPoolWorkers();
     startPaymentProcessor();
     startWebsite();

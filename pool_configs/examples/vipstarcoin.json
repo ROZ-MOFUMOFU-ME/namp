@@ -133,8 +133,9 @@
 
     "p2p": {
         "enabled": true,
-        "host": "127.0.0.1",
-        "port": 31915,
+        // host: the first daemon's; port: the one that daemon listens on
+        // "host": "127.0.0.1",
+        // "port": 31915,
         "disableTransactions": true
     },
     "_comment_enabled": "set true after: VIPS daemon running+synced, address/rpc credentials filled in",

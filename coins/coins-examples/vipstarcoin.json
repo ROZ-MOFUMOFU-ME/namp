@@ -7,11 +7,9 @@
 
     "peerMagic": "012ce7b5",
     "txfee": 0.001,
+    // PoW block spacing: not measured on a PoS/PoW chain
     "blockTime": 120,
 
-    "getInfo": false,
-    "noNetworkInfo": false,
-    "noGetnetworkhashps": true,
     "networkHashFromDiff": true,
     "_comment_networkHashFromDiff": "PoS/PoW hybrid: the daemon's networkhashps folds in the (far harder) PoS difficulty and reads absurdly high (e.g. 568 TH/s), which breaks pool Luck. Derive the PoW-only network hashrate from the raw PoW difficulty (networkDiff * 2^32 / blockTime) instead.",
 

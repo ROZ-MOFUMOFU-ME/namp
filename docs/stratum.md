@@ -78,7 +78,7 @@ const pool = createPool(
         address: 'bc1q…', // block rewards go here
         rewardRecipients: { 'bc1q…fee': 1.0 }, // percent of each block, as coinbase outputs
 
-        blockRefreshInterval: 500, // ms between getblocktemplate polls
+        blockRefreshInterval: 500, // ms between getblocktemplate polls (left out: a fifth of coin.blockTime, 1 to 5 s)
         jobRebroadcastTimeout: 55, // s without a new block before the job is re-sent
         connectionTimeout: 600, // s of silence before a worker is dropped
         emitInvalidBlockHashes: false,

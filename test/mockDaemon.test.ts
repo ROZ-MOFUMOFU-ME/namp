@@ -537,3 +537,108 @@ test('answers the BIP 310 extensions: version rolling and suggested difficulty',
     assert.equal(declined.error, null);
     assert.deepEqual(declined.result, { 'version-rolling': false });
 });
+
+/*
+ * blockRefreshInterval is the fallback for a daemon that cannot tell the pool
+ * about new blocks itself: no p2p slot (a full node drops the pool's peer), no
+ * blocknotify (the daemon runs on another host). The interval was lost in the
+ * 0.3.0 migration (001d1854), so such a pool learnt of a new block only when
+ * jobRebroadcastTimeout fired — every 55 s on a coin with 5 s blocks.
+ */
+test('polls getblocktemplate every blockRefreshInterval and stops with the pool', async () => {
+    const state: DaemonState = {
+        calls: [],
+        submittedBlocks: [],
+        confirmedHashes: []
+    };
+    let tip = { previousblockhash: '00'.repeat(32), height: 101 };
+    const daemon = await startMockDaemon(state, {
+        getblocktemplate: () => ({
+            version: 4,
+            previousblockhash: tip.previousblockhash,
+            bits: EASY_BITS,
+            height: tip.height,
+            curtime: Math.floor(Date.now() / 1000) - 10,
+            coinbasevalue: 5000000000,
+            target: '7fffff' + '00'.repeat(29),
+            transactions: [],
+            mutable: ['time', 'transactions', 'prevblock'],
+            noncerange: '00000000ffffffff',
+            sigoplimit: 20000,
+            sizelimit: 1000000
+        })
+    });
+    cleanup.push(() => daemon.close());
+    const daemonPort = (daemon.address() as net.AddressInfo).port;
+
+    const port = 3700 + Math.floor(process.pid % 100);
+    const pool: any = createPool(
+        {
+            coin: {
+                name: 'mockcoin',
+                symbol: 'MOCK',
+                algorithm: 'sha256',
+                peerMagic: 'fabfb5da'
+            },
+            address: POOL_ADDRESS,
+            rewardRecipients: {},
+            blockRefreshInterval: 50,
+            jobRebroadcastTimeout: 3600, // only polling can bring the new block
+            connectionTimeout: 60,
+            p2p: { enabled: false },
+            ports: { [port]: { diff: 0.0001, varDiff: undefined } },
+            daemons: [
+                { host: HOST, port: daemonPort, user: 'mock', password: 'mock' }
+            ]
+        },
+        (_ip: any, _port: any, _worker: any, _password: any, callback: any) =>
+            callback({ error: null, authorized: true, disconnect: false })
+    );
+    let stopped = false;
+    const stop = () => {
+        if (!stopped) pool.stop();
+        stopped = true;
+    };
+    cleanup.push(stop);
+    const logs: string[] = [];
+    pool.on('log', (_severity: string, text: string) => {
+        logs.push(text);
+    });
+    pool.start();
+    await new Promise<void>((resolve, reject) => {
+        pool.once('started', resolve);
+        setTimeout(() => reject(new Error('pool did not start')), 15000);
+    });
+
+    const client = new StratumClient(port);
+    cleanup.push(() => client.close());
+    await client.connected();
+    await client.call('mining.subscribe', ['namp-test/1.0']);
+    await client.call('mining.authorize', ['miner.rig1', 'x']);
+    const [, firstPrevHash] = await client.job();
+
+    // The daemon moves on to a new block; polling alone must notice it.
+    tip = { previousblockhash: '11'.repeat(32), height: 102 };
+    const deadline = Date.now() + 3000;
+    let fresh: any;
+    while (!fresh && Date.now() < deadline) {
+        fresh = client.notifications.find(
+            (n) => n.method === 'mining.notify' && n.params[1] !== firstPrevHash
+        );
+        if (!fresh) await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(fresh, 'the new block reaches the miner through polling');
+    assert.equal(fresh.params[8], true, 'a new block cleans the old jobs');
+    assert.ok(
+        logs.some((text) => text.includes('Block notification via RPC polling'))
+    );
+
+    // stop() ends the polling: no getblocktemplate call after it.
+    stop();
+    await new Promise((r) => setTimeout(r, 100)); // a poll in flight lands
+    const count = () =>
+        state.calls.filter((method) => method === 'getblocktemplate').length;
+    const atStop = count();
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(count(), atStop, 'no polling after stop()');
+});

@@ -6,10 +6,8 @@
     "peerMagic": "c3d4d2fe",
     "peerMagicTestnet": "cdf2c0ef",
     "txfee": 0.03,
+    // PoW block spacing: not measured on a PoS/PoW chain
     "blockTime": 90,
 
-    "getInfo": true,
-    "noNetworkInfo": true,
-    "noGetnetworkhashps": true,
     "subVersion": "/Antenna:{version}/"
 }

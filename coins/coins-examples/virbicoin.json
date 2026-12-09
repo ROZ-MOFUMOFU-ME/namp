@@ -2,7 +2,8 @@
     "name": "virbicoin",
     "symbol": "VBC",
     "algorithm": "ethash",
-    "blockTime": 12,
+    // Measured from the chain at start; uncomment to fix it:
+    // "blockTime": 12,
     "epochLength": 30000,
     "_comment_blockRewardSchedule": "From go-virbicoin consensus.go calcBlockReward: 8 VBC, minus 1 every 2,100,000 blocks starting at 4,200,000, floor 1 VBC.",
     "blockRewardSchedule": [

@@ -8,6 +8,7 @@ import { Server } from './stratum.ts';
 import jobManager from './jobManager.ts';
 import * as util from './util.ts';
 import algos from './algoProperties.ts';
+import { autoBlockRefreshMs } from './autoConfig.ts';
 import GetworkServer from './getworkServer.ts';
 import Sv2Server from './sv2/server.ts';
 
@@ -49,8 +50,13 @@ class Pool extends events.EventEmitter {
             throw new Error();
         }
 
+        /** getblocktemplate polling (SetupBlockPolling), cleared by stop(). */
+        let blockPollingInterval: ReturnType<typeof setInterval> | undefined;
+
         /** Stop the stratum server and release the pool's handles. */
         this.stop = function (callback?: () => void) {
+            clearInterval(blockPollingInterval);
+            blockPollingInterval = undefined;
             const stopStratum = () => {
                 if (_this.stratumServer) _this.stratumServer.stop(callback);
                 else callback?.();
@@ -211,13 +217,8 @@ class Pool extends events.EventEmitter {
                     : [])
             ];
 
-            if (
-                typeof options.blockRefreshInterval === 'number' &&
-                options.blockRefreshInterval > 0
-            )
-                infoLines.push(
-                    `Block polling every:\t${options.blockRefreshInterval} ms`
-                );
+            if (blockPollingMs() > 0)
+                infoLines.push(`Block polling every:\t${blockPollingMs()} ms`);
 
             emitSpecialLog(infoLines.join('\n\t\t\t\t\t\t'));
         }
@@ -1106,23 +1107,38 @@ class Pool extends events.EventEmitter {
                 });
         }
 
+        /** blockRefreshInterval, or its "auto" value when the config has none. */
+        function blockPollingMs(): number {
+            return typeof options.blockRefreshInterval === 'number'
+                ? options.blockRefreshInterval
+                : autoBlockRefreshMs(options.coin.blockTime);
+        }
+
         function SetupBlockPolling() {
-            if (
-                typeof options.blockRefreshInterval !== 'number' ||
-                options.blockRefreshInterval <= 0
-            ) {
+            const interval = blockPollingMs();
+            if (interval <= 0) {
                 emitLog('Block template polling has been disabled');
                 return;
             }
 
-            GetBlockTemplate(function (
-                error: any,
-                _result: any,
-                foundNewBlock: any
-            ) {
-                if (foundNewBlock)
-                    emitLog('Block notification via RPC polling');
-            });
+            // One poll at a time: with a remote daemon and a short interval,
+            // calls would otherwise queue up behind a slow answer. A poll that
+            // never answers stops holding the next one back after 30 s.
+            let pollStarted = 0;
+            clearInterval(blockPollingInterval);
+            blockPollingInterval = setInterval(function () {
+                if (pollStarted && Date.now() - pollStarted < 30000) return;
+                pollStarted = Date.now();
+                GetBlockTemplate(function (
+                    _error: any,
+                    _result: any,
+                    foundNewBlock: any
+                ) {
+                    pollStarted = 0;
+                    if (foundNewBlock)
+                        emitLog('Block notification via RPC polling');
+                });
+            }, interval);
         }
 
         function GetBlockTemplate(callback: any) {

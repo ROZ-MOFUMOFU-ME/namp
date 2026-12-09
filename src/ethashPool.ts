@@ -446,9 +446,9 @@ class EthashPool extends events.EventEmitter {
                     fields.push([
                         'Work polling every',
                         `${
-                            options.blockRefreshInterval === undefined
-                                ? DEFAULT_POLL_MS
-                                : options.blockRefreshInterval
+                            typeof options.blockRefreshInterval === 'number'
+                                ? options.blockRefreshInterval
+                                : DEFAULT_POLL_MS
                         } ms`
                     ]);
                 }
@@ -501,9 +501,9 @@ class EthashPool extends events.EventEmitter {
                     }
 
                     const interval =
-                        options.blockRefreshInterval === undefined
-                            ? DEFAULT_POLL_MS
-                            : options.blockRefreshInterval;
+                        typeof options.blockRefreshInterval === 'number'
+                            ? options.blockRefreshInterval
+                            : DEFAULT_POLL_MS;
                     if (interval > 0) {
                         pollTimer = setInterval(() => {
                             if (!stopped) pollWork();

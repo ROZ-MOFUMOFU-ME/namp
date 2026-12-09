@@ -2,7 +2,8 @@
     "name": "EthereumClassic",
     "symbol": "ETC",
     "algorithm": "etchash",
-    "blockTime": 13,
+    // Measured from the chain at start; uncomment to fix it:
+    // "blockTime": 13,
     "_comment_epochLength": "ECIP-1099: the Etchash DAG epoch is 60000 blocks, half the Ethash rate, which keeps the DAG under 4 GB for years.",
     "epochLength": 60000,
     "_comment_blockRewardSchedule": "ECIP-1017 (5M20): the block reward falls by 20% every 5,000,000 blocks; era n starts at block (n-1)*5000000+1. Uncle rewards are not paid by the pool.",

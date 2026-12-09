@@ -6,11 +6,8 @@
     "peerMagic": "4b6f746f",
     "peerMagicTestnet": "546f6b6f",
     "txfee": 0.0001,
-    "blockTime": 60,
-
-    "getInfo": false,
-    "noNetworkInfo": false,
-    "noGetnetworkhashps": true,
+    // Measured from the chain at start; uncomment to fix it:
+    // "blockTime": 60,
 
     "explorer": {
         "txURL": "https://test-koto.blockbook.ovh//tx/",

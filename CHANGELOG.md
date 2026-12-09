@@ -5,6 +5,33 @@ generated commit list, this file the summary.
 
 ## Unreleased
 
+- `blockRefreshInterval` polls again. Since 0.3.0 the pool asked the
+  daemon for a block template once at start and never again, so a pool
+  heard of a new block only over P2P, from `blocknotify`, or when
+  `jobRebroadcastTimeout` fired. A daemon on another host (no
+  `blocknotify`) whose connection slots are full (it drops the pool's P2P
+  peer) left the miners on the old block until the timeout: 55 seconds on
+  a coin with 5-second blocks. The pool now calls `getblocktemplate` every
+  `blockRefreshInterval` milliseconds, one call at a time, and `stop()`
+  ends the polling. Check the interval in `defaultPoolConfigs` and in each
+  pool before upgrading: a value that never took effect (such as 50) now
+  does, as one call per interval to each pool's daemon from every fork.
+  Left out, the interval now follows the block time (next entry).
+- namp works out what a pool config used to spell out about the chain. At
+  start, before it forks anything, the master asks each pool's first daemon
+  for the block time (the average spacing of its last 1,000 blocks), for
+  the methods it lacks (the `getInfo` / `noNetworkInfo` /
+  `noGetnetworkhashps` flags: "Method not found" for `getblockchaininfo`,
+  `getnetworkinfo`, `getnetworkhashps`) and for the P2P port it listens on.
+  `p2p.host` becomes that daemon's host and `blockRefreshInterval` a fifth
+  of the block time, 1 to 5 seconds (Ethash pools keep polling
+  `eth_getWork` every 500 ms). A value written in a config still wins;
+  `"auto"`, or no value, asks for this, and the master logs what it
+  settled on. PoS/PoW chains are not measured, because their PoS blocks
+  would shorten the block time: they keep `blockTime` as their PoW
+  spacing. The examples drop the three flags and comment out `blockTime`,
+  `blockRefreshInterval` and the P2P host and port. An interval under
+  250 ms is logged as a warning.
 - The live stats stream (`/api/live_stats`) delivers its updates. The
   website compresses its responses, and the periodic stats pushes were
   written without a flush, so they stayed in the compressor; nginx, seeing

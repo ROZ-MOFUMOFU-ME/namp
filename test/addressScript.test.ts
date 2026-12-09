@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import jsonMinify from 'node-json-minify';
 
 import * as util from '../src/util.ts';
 
@@ -105,7 +106,8 @@ const witness = (version: number, program: Buffer) =>
 
 /** A coin definition's address block the way init.ts hands it to the pool. */
 function networkOf(file: string, key: 'mainnet' | 'testnet') {
-    const params = JSON.parse(fs.readFileSync(file, 'utf8'))[key];
+    // with // comments, read like init.ts does
+    const params = JSON.parse(jsonMinify(fs.readFileSync(file, 'utf8')))[key];
     return {
         ...params,
         bip32: {

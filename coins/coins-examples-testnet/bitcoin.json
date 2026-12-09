@@ -9,11 +9,8 @@
     "peerMagic": "f9beb4d9",
     "peerMagicTestnet": "1c163f28",
     "txfee": 0.0001,
-    "blockTime": 600,
-
-    "getInfo": false,
-    "noNetworkInfo": false,
-    "noGetnetworkhashps": false,
+    // Measured from the chain at start; uncomment to fix it:
+    // "blockTime": 600,
 
     "explorer": {
         "txURL": "https://mempool.space/testnet4/tx/",

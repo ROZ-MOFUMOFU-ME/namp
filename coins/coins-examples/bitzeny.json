@@ -6,11 +6,8 @@
     "peerMagic": "daa5bef9",
     "peerMagicTestnet": "59454e59",
     "txfee": 0.0001,
-    "blockTime": 90,
-
-    "getInfo": false,
-    "noNetworkInfo": false,
-    "noGetnetworkhashps": true,
+    // Measured from the chain at start; uncomment to fix it:
+    // "blockTime": 90,
 
     "explorer": {
         "txURL": "https://insight.bitzeny.jp/tx/",

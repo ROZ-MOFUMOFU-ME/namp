@@ -114,8 +114,9 @@
 
     "p2p": {
         "enabled": true,
-        "host": "127.0.0.1",
-        "port": 8877,
+        // host: the first daemon's; port: the one that daemon listens on
+        // "host": "127.0.0.1",
+        // "port": 8877,
         "disableTransactions": true
     }
 }

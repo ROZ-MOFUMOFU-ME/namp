@@ -89,7 +89,7 @@ cp config_example.json config.json
 
     /* Every pool config inherits these unless it sets its own. */
     "defaultPoolConfigs": {
-        "blockRefreshInterval": 500,    // ms between getblocktemplate polls (p2p notifications are instant anyway)
+        // "blockRefreshInterval": 500, // ms between getblocktemplate polls; left out: a fifth of the block time, 1 to 5 s
         "jobRebroadcastTimeout": 55,    // s without a new block before the job is re-sent (miners drop silent pools)
         "connectionTimeout": 600,       // s of silence before a worker is disconnected
         "emitInvalidBlockHashes": false,
@@ -235,8 +235,9 @@ cp pool_configs/examples/bitcoin.json pool_configs/
     ],
 
     /* Peer connection to the daemon for instant block notifications
-       (needs peerMagic in the coin definition). */
-    "p2p": { "enabled": true, "host": "127.0.0.1", "port": 8333, "disableTransactions": true }
+       (needs peerMagic in the coin definition). host is the first daemon's
+       and port the one that daemon listens on, unless written here. */
+    "p2p": { "enabled": true, "disableTransactions": true }
 }
 ```
 
@@ -246,6 +247,24 @@ Any key of `defaultPoolConfigs` (`banning`, `connectionTimeout`,
 for this pool. Ethash pools use a smaller shape described in
 [ethash.md](ethash.md#pool-configuration).
 
+### Settings namp works out
+
+At start, before it forks anything, the master asks each pool's first daemon
+for what a config would otherwise have to spell out, and logs the result
+(`Automatic settings: …`):
+
+| Setting                                                         | Left out (or `"auto"`)                                                                                         |
+| --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `coin.blockTime`                                                | The average spacing of the last 1,000 blocks. PoS/PoW chains are not measured: write their PoW spacing.        |
+| `blockRefreshInterval`                                          | A fifth of the block time, 1 to 5 s (Ethash pools: `eth_getWork` every 500 ms).                                |
+| `p2p.host`, `p2p.port`                                          | The first daemon's host; the port it advertises, or the one its inbound peers came in on.                      |
+| `coin.getInfo`, `coin.noNetworkInfo`, `coin.noGetnetworkhashps` | Set for a daemon that answers "Method not found" to `getblockchaininfo`, `getnetworkinfo`, `getnetworkhashps`. |
+
+A value written in the config always wins. A daemon that cannot be reached at
+start leaves these at their old defaults until the next start; the pool itself
+does not start without it either. A daemon behind NAT with no inbound peers
+cannot name its P2P port: the log says so, and `p2p.port` has to be written.
+
 Difficulty units: on `sha256` a share of difficulty 1 is 2³² hashes; scrypt
 and the yescrypt/yespower family count 2¹⁶ hashes per difficulty unit. The
 pool sums difficulty, not share count — a miner submitting ten shares at 0.1
@@ -254,8 +273,8 @@ and one submitting one share at 1.0 have done the same work.
 ### Block notifications and admin commands
 
 New blocks arrive over P2P the moment the daemon sees them (`p2p.enabled`),
-so no `blocknotify` script is needed; `blockRefreshInterval` polling is the
-fallback.
+so no `blocknotify` script is needed; `blockRefreshInterval` polling (every
+fifth of the block time unless set) is the fallback.
 
 Operator commands go through the password-gated admin API (also behind the
 `/admin` page); the password is `website.adminCenter.password`:

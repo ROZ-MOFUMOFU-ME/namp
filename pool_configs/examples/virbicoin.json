@@ -57,6 +57,7 @@
         "checkThreshold": 500,
         "purgeInterval": 300
     },
-    "connectionTimeout": 600,
-    "blockRefreshInterval": 500
+    "connectionTimeout": 600
+    // Left out: eth_getWork every 500 ms
+    // "blockRefreshInterval": 500
 }

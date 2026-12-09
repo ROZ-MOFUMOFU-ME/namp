@@ -5,11 +5,9 @@
 
     "peerMagic": "f9beb9e9",
     "peerMagicTestnet": "0c120807",
-    "blockTime": 120,
+    // Measured from the chain at start; uncomment to fix it:
+    // "blockTime": 120,
 
-    "getInfo": false,
-    "noNetworkInfo": false,
-    "noGetnetworkhashps": true,
     "version_mask": true,
 
     "explorer": {

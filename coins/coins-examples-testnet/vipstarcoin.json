@@ -8,11 +8,9 @@
     "peerMagic": "012ce7b5",
     "peerMagicTestnet": "1a2b3c4d",
     "txfee": 0.001,
+    // PoW block spacing: not measured on a PoS/PoW chain
     "blockTime": 120,
 
-    "getInfo": false,
-    "noNetworkInfo": false,
-    "noGetnetworkhashps": true,
     "miningTools": [
         {
             "name": "ccminer-vips (recommended)",
