@@ -5,6 +5,18 @@ generated commit list, this file the summary.
 
 ## Unreleased
 
+- One line from outside no longer stops a pool fork. Requests no real
+  miner sends threw inside the stratum socket handler, which ends the fork
+  and every miner on it; the master starts a new one two seconds later, so
+  one line each time kept a port down. On Bitcoin-type ports: a
+  `mining.authorize` with no params, a number for the login or the
+  password, or no password at all; a `mining.subscribe` with a number; a
+  `mining.suggest_target` with no target or a number; a `mining.submit`
+  with fewer than five strings. On Ethash ports: a `null` line, or an
+  `eth_submitWork` whose params are not three strings. They now get an
+  "invalid params" reply (a miner that sends no password is authorized
+  with an empty one), and whatever a handler still cannot take closes only
+  the sender's connection, as does anything else in the same packet.
 - Stats no longer reads the whole share window and the whole pending set
   on every update. The window holds one entry per share (about 150 per
   connection in 10 minutes at a 4-second share target), so its read grew

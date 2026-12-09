@@ -676,7 +676,7 @@ class StratumClient extends events.EventEmitter {
 
             if (
                 message.params &&
-                message.params[0] &&
+                typeof message.params[0] === 'string' &&
                 message.params[0].toLowerCase().indexOf('nicehash/') === 0
             ) {
                 let coinAlgo = options.coin.algorithm.toLowerCase();
@@ -759,8 +759,27 @@ class StratumClient extends events.EventEmitter {
         }
 
         function handleAuthorize(message: any, replyToSocket: any) {
-            _this.workerName = message.params[0];
-            _this.workerPass = message.params[1];
+            // Both come from the network. A login that is not a string is
+            // refused; the password is optional (some miners send none) and
+            // is parsed for "d=" and the like below, so it must be a string.
+            const params = Array.isArray(message.params) ? message.params : [];
+            if (typeof params[0] !== 'string') {
+                if (replyToSocket) {
+                    sendJson({
+                        id: message.id,
+                        result: false,
+                        error: [20, 'invalid params', null]
+                    });
+                }
+                return;
+            }
+            _this.workerName = params[0];
+            _this.workerPass =
+                typeof params[1] === 'string'
+                    ? params[1]
+                    : params[1] == null
+                      ? ''
+                      : String(params[1]);
             options.authorizeFn(
                 _this.remoteAddress,
                 options.socket.localPort,
@@ -872,6 +891,23 @@ class StratumClient extends events.EventEmitter {
                 considerBan(false);
                 return;
             }
+            // Worker name, job id, extranonce2, ntime and nonce: five strings
+            // (a sixth, the version bits, is checked below when it is used).
+            if (
+                !Array.isArray(message.params) ||
+                message.params.length < 5 ||
+                !message.params
+                    .slice(0, 5)
+                    .every((p: any) => typeof p === 'string')
+            ) {
+                sendJson({
+                    id: message.id,
+                    result: null,
+                    error: [20, 'invalid params', null]
+                });
+                considerBan(false);
+                return;
+            }
             const params: any = {
                 name: message.params[0],
                 jobId: message.params[1],
@@ -915,6 +951,17 @@ class StratumClient extends events.EventEmitter {
         }
 
         function handleSuggestTarget(message: any) {
+            const target = Array.isArray(message.params)
+                ? message.params[0]
+                : undefined;
+            if (typeof target !== 'string' || !isValidHexRegex.test(target)) {
+                sendJson({
+                    id: message.id,
+                    result: false,
+                    error: [20, 'invalid params', null]
+                });
+                return;
+            }
             let zeroPad = 0;
             for (let i = 0; i < message.params[0].length; i++) {
                 if (i === ('0' as any)) {
@@ -1043,7 +1090,9 @@ class StratumClient extends events.EventEmitter {
                     const incomplete =
                         dataBuffer.slice(-1) === '\n' ? '' : messages.pop();
                     messages.forEach(function (message: any) {
-                        if (message === '') return;
+                        // Nothing more from a connection already dropped
+                        // (malformed line or ban earlier in this chunk).
+                        if (message === '' || socket.destroyed) return;
                         let messageJson;
                         try {
                             messageJson = JSON.parse(message);
@@ -1059,7 +1108,15 @@ class StratumClient extends events.EventEmitter {
                         }
 
                         if (messageJson) {
-                            handleMessage(messageJson);
+                            // A message no handler can take costs its own
+                            // connection, not the pool process (an uncaught
+                            // throw here ends the fork and every miner on it).
+                            try {
+                                handleMessage(messageJson);
+                            } catch {
+                                _this.emit('malformedMessage', message);
+                                socket.destroy();
+                            }
                         }
                     });
                     dataBuffer = incomplete!;

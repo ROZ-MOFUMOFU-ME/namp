@@ -79,7 +79,7 @@ function rawClient(port: number) {
     };
 }
 
-async function startPool(ports: any) {
+async function startPool(ports: any, authorizeFn?: any) {
     const daemon = await startMockDaemon();
     cleanup.push(() => daemon.close());
     const pool: any = createEthashPool(
@@ -96,8 +96,9 @@ async function startPool(ports: any) {
                 }
             ]
         },
-        (_ip: any, _p: any, _l: any, _w: any, cb: any) =>
-            cb({ error: null, authorized: true, disconnect: false })
+        authorizeFn ??
+            ((_ip: any, _p: any, _l: any, _w: any, cb: any) =>
+                cb({ error: null, authorized: true, disconnect: false }))
     );
     cleanup.push(() => pool.stop());
     pool.on('log', () => {});
@@ -166,4 +167,87 @@ test('an oversized line is dropped rather than buffered', async () => {
     // 64 KB with no newline: a client trying to grow the pool's buffer.
     client.socket.write('x'.repeat(64 * 1024));
     assert.equal(await closed, true, 'the connection is closed');
+});
+
+const WALLET = '0x' + '11'.repeat(20);
+
+/** Resolves true when the server closes the socket, false after 5 s. */
+function closedBy(socket: net.Socket): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+        socket.once('close', () => resolve(true));
+        setTimeout(() => resolve(false), 5000);
+    });
+}
+
+test('a line that is not a JSON object closes only its own connection', async () => {
+    const port = 4500 + (process.pid % 100);
+    await startPool({ [port]: { diff: 1000 } });
+
+    // "null" parses and used to reach the handler, which threw there: one
+    // unauthenticated line ended the pool process and every miner on it.
+    for (const line of ['null', '5', '"x"']) {
+        const peer = rawClient(port);
+        cleanup.push(() => peer.socket.destroy());
+        await peer.connected();
+        const closed = closedBy(peer.socket);
+        peer.socket.write(line + '\n');
+        assert.equal(await closed, true, `${line}: the sender is dropped`);
+    }
+
+    const miner = rawClient(port);
+    cleanup.push(() => miner.socket.destroy());
+    await miner.connected();
+    miner.send({ id: 1, method: 'eth_submitLogin', params: [WALLET, 'x'] });
+    assert.equal((await miner.waitFor(1)).result, true, 'still serving');
+});
+
+test('eth_submitWork with params that are not three strings is refused', async () => {
+    const port = 4600 + (process.pid % 100);
+    await startPool({ [port]: { diff: 1000 } });
+
+    const miner = rawClient(port);
+    cleanup.push(() => miner.socket.destroy());
+    await miner.connected();
+    miner.send({ id: 1, method: 'eth_submitLogin', params: [WALLET, 'x'] });
+    assert.equal((await miner.waitFor(1)).result, true);
+
+    // 5 and {} are not iterable and used to throw inside the handler; the
+    // rest would have reached share checking as non-strings.
+    const bad = [5, {}, null, [1, 2, 3], ['0x01', HEADER]];
+    for (let i = 0; i < bad.length; i++) {
+        miner.send({ id: 10 + i, method: 'eth_submitWork', params: bad[i] });
+        const reply = await miner.waitFor(10 + i);
+        assert.equal(reply.result, false, JSON.stringify(bad[i]));
+        assert.match(reply.error.message, /invalid params/);
+    }
+
+    miner.send({ id: 20, method: 'eth_getWork', params: [] });
+    const work = await miner.waitFor(20);
+    assert.equal(work.error, undefined, 'the same connection still works');
+    assert.equal(work.result[0], HEADER);
+});
+
+test('a handler that throws costs its own connection, not the pool', async () => {
+    const port = 4700 + (process.pid % 100);
+    // Stands in for any bug behind a message: an authorizer that throws.
+    await startPool(
+        { [port]: { diff: 1000 } },
+        (_ip: any, _p: any, login: any, _w: any, cb: any) => {
+            if (login === 'boom') throw new Error('authorizer bug');
+            cb({ error: null, authorized: true, disconnect: false });
+        }
+    );
+
+    const peer = rawClient(port);
+    cleanup.push(() => peer.socket.destroy());
+    await peer.connected();
+    const closed = closedBy(peer.socket);
+    peer.send({ id: 1, method: 'eth_submitLogin', params: ['boom', 'x'] });
+    assert.equal(await closed, true, 'the connection that hit it is dropped');
+
+    const miner = rawClient(port);
+    cleanup.push(() => miner.socket.destroy());
+    await miner.connected();
+    miner.send({ id: 1, method: 'eth_submitLogin', params: [WALLET, 'x'] });
+    assert.equal((await miner.waitFor(1)).result, true, 'still serving');
 });

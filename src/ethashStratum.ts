@@ -85,7 +85,11 @@ class StratumClient extends events.EventEmitter {
         function handleMessage(message: any) {
             switch (message.method) {
                 case 'eth_submitLogin': {
-                    const login = (message.params && message.params[0]) || '';
+                    const login =
+                        Array.isArray(message.params) &&
+                        typeof message.params[0] === 'string'
+                            ? message.params[0]
+                            : '';
                     // eth-proxy puts the rig name in a top-level "worker" member
                     // of the login message; params[1] is the PASSWORD (usually
                     // "x"). Reading params[1] credited every lolMiner rig as
@@ -159,7 +163,24 @@ class StratumClient extends events.EventEmitter {
                         });
                         return;
                     }
-                    const [nonce, headerHash, mixHash] = message.params || [];
+                    const [nonce, headerHash, mixHash] = Array.isArray(
+                        message.params
+                    )
+                        ? message.params
+                        : [];
+                    if (
+                        typeof nonce !== 'string' ||
+                        typeof headerHash !== 'string' ||
+                        typeof mixHash !== 'string'
+                    ) {
+                        send({
+                            id: message.id,
+                            jsonrpc: '2.0',
+                            result: false,
+                            error: { code: -1, message: 'invalid params' }
+                        });
+                        return;
+                    }
                     _this.emit(
                         'submit',
                         { nonce, headerHash, mixHash },
@@ -245,7 +266,22 @@ class StratumClient extends events.EventEmitter {
                     socket.destroy();
                     return;
                 }
-                handleMessage(message);
+                // A request is a JSON object ("null" parses, then breaks the
+                // handler). Whatever a handler cannot take costs this
+                // connection, not the pool process: an uncaught throw here
+                // ends the fork and every miner on it.
+                if (message === null || typeof message !== 'object') {
+                    _this.emit('malformedMessage', line);
+                    socket.destroy();
+                    return;
+                }
+                try {
+                    handleMessage(message);
+                } catch {
+                    _this.emit('malformedMessage', line);
+                    socket.destroy();
+                    return;
+                }
             }
         });
         socket.on('close', () => _this.emit('socketDisconnect'));
