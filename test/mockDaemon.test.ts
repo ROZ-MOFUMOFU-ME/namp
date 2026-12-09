@@ -642,3 +642,108 @@ test('polls getblocktemplate every blockRefreshInterval and stops with the pool'
     await new Promise((r) => setTimeout(r, 300));
     assert.equal(count(), atStop, 'no polling after stop()');
 });
+
+/*
+ * A rebroadcast that gets no template (the daemon is restarting or still
+ * loading its block index) used to end the rebroadcasts: the countdown is set
+ * again only when jobs go out. With p2p lost and no polling, the pool then kept
+ * its old job until it restarted. Now the countdown starts again.
+ */
+test('a rebroadcast without a template tries again after the same wait', async () => {
+    const state: DaemonState = {
+        calls: [],
+        submittedBlocks: [],
+        confirmedHashes: []
+    };
+    let loading = false;
+    let tip = { previousblockhash: '00'.repeat(32), height: 101 };
+    const daemon = await startMockDaemon(state, {
+        getblocktemplate: () =>
+            loading
+                ? { __error: { code: -28, message: 'Loading block index...' } }
+                : {
+                      version: 4,
+                      previousblockhash: tip.previousblockhash,
+                      bits: EASY_BITS,
+                      height: tip.height,
+                      curtime: Math.floor(Date.now() / 1000) - 10,
+                      coinbasevalue: 5000000000,
+                      target: '7fffff' + '00'.repeat(29),
+                      transactions: [],
+                      mutable: ['time', 'transactions', 'prevblock'],
+                      noncerange: '00000000ffffffff',
+                      sigoplimit: 20000,
+                      sizelimit: 1000000
+                  }
+    });
+    cleanup.push(() => daemon.close());
+    const daemonPort = (daemon.address() as net.AddressInfo).port;
+
+    const port = 3800 + Math.floor(process.pid % 100);
+    const pool: any = createPool(
+        {
+            coin: {
+                name: 'mockcoin',
+                symbol: 'MOCK',
+                algorithm: 'sha256',
+                peerMagic: 'fabfb5da'
+            },
+            address: POOL_ADDRESS,
+            rewardRecipients: {},
+            blockRefreshInterval: 0, // no polling: only the rebroadcast asks for templates
+            jobRebroadcastTimeout: 0.2,
+            connectionTimeout: 60,
+            p2p: { enabled: false },
+            ports: { [port]: { diff: 0.0001, varDiff: undefined } },
+            daemons: [
+                { host: HOST, port: daemonPort, user: 'mock', password: 'mock' }
+            ]
+        },
+        (_ip: any, _port: any, _worker: any, _password: any, callback: any) =>
+            callback({ error: null, authorized: true, disconnect: false })
+    );
+    cleanup.push(() => pool.stop());
+    const logs: string[] = [];
+    pool.on('log', (_severity: string, text: string) => {
+        logs.push(text);
+    });
+    pool.start();
+    await new Promise<void>((resolve, reject) => {
+        pool.once('started', resolve);
+        setTimeout(() => reject(new Error('pool did not start')), 15000);
+    });
+
+    const client = new StratumClient(port);
+    cleanup.push(() => client.close());
+    await client.connected();
+    await client.call('mining.subscribe', ['namp-test/1.0']);
+    await client.call('mining.authorize', ['miner.rig1', 'x']);
+    const [, firstPrevHash] = await client.job();
+
+    // The daemon restarts: every rebroadcast in the next second gets an error.
+    loading = true;
+    const rebroadcasts = () =>
+        logs.filter((text) => text.startsWith('No new blocks for')).length;
+    const before = rebroadcasts();
+    await new Promise((r) => setTimeout(r, 1000));
+    assert.ok(
+        rebroadcasts() - before >= 3,
+        `the rebroadcasts go on while the daemon loads (${rebroadcasts() - before})`
+    );
+
+    // The daemon is back on a new block: the next rebroadcast brings it to the miner.
+    tip = { previousblockhash: '22'.repeat(32), height: 102 };
+    loading = false;
+    const deadline = Date.now() + 3000;
+    let fresh: any;
+    while (!fresh && Date.now() < deadline) {
+        fresh = client.notifications.find(
+            (n) => n.method === 'mining.notify' && n.params[1] !== firstPrevHash
+        );
+        if (!fresh) await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(
+        fresh,
+        'the new block reaches the miner after the daemon is back'
+    );
+});

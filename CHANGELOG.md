@@ -32,6 +32,17 @@ generated commit list, this file the summary.
   spacing. The examples drop the three flags and comment out `blockTime`,
   `blockRefreshInterval` and the P2P host and port. An interval under
   250 ms is logged as a warning.
+- A daemon restart no longer leaves a pool on the old block. When the
+  daemon refused the pool's P2P connection (it was restarting), the pool
+  gave P2P up until the pool itself restarted; and a rebroadcast that got
+  an error from `getblocktemplate` (a daemon still loading its block
+  index) ended the rebroadcasts until the next job went out. Without
+  polling (first entry), such a pool kept its miners on the old block
+  until it restarted. The pool now tries P2P again every 30 seconds
+  (`p2p.retryMs`) and reports only the first failure of a run, and a
+  rebroadcast without a template waits `jobRebroadcastTimeout` and tries
+  again. A connection closed before the handshake is no longer blamed on
+  the magic alone: a full or starting daemon does the same.
 - The live stats stream (`/api/live_stats`) delivers its updates. The
   website compresses its responses, and the periodic stats pushes were
   written without a flush, so they stayed in the compressor; nginx, seeing

@@ -57,7 +57,15 @@ class Peer extends events.EventEmitter {
         );
         const magicInt = magic.readUInt32LE(0);
         let verack = false;
-        let validConnectionConfig = true;
+        // A refused or failed connection is tried again every RETRY_MS (a restarting or full
+        // daemon); only the first failure of a run is reported. stop() ends it.
+        const RETRY_MS =
+            Number(options.p2p.retryMs) > 0
+                ? Number(options.p2p.retryMs)
+                : 30000;
+        let failing = false;
+        let stopped = false;
+        let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
         //https://en.bitcoin.it/wiki/Protocol_specification#Inventory_Vectors
         const invCodes = {
@@ -93,7 +101,16 @@ class Peer extends events.EventEmitter {
             Connect();
         })();
 
+        /** Close the connection and stop trying again (the pool is stopping). */
+        _this.stop = function () {
+            stopped = true;
+            clearTimeout(retryTimer);
+            if (client) client.destroy();
+        };
+
         function Connect() {
+            if (stopped) return;
+            let errored = false;
             client = net.connect(
                 {
                     host: options.p2p.host,
@@ -104,18 +121,29 @@ class Peer extends events.EventEmitter {
                 }
             );
             client.on('close', function () {
+                if (stopped) return;
                 if (verack) {
                     _this.emit('disconnected');
                     verack = false;
                     Connect();
-                } else if (validConnectionConfig)
-                    _this.emit('connectionRejected');
+                    return;
+                }
+                // Refused, failed, or closed before the handshake: before 2026-12-09 the pool gave
+                // p2p up here until it restarted, so a daemon restart left it without block notices.
+                if (!failing) {
+                    failing = true;
+                    if (!errored) _this.emit('connectionRejected');
+                    _this.emit('retrying', RETRY_MS);
+                }
+                retryTimer = setTimeout(Connect, RETRY_MS);
+                retryTimer.unref();
             });
             client.on('error', function (e: any) {
-                if (e.code === 'ECONNREFUSED') {
-                    validConnectionConfig = false;
-                    _this.emit('connectionFailed');
-                } else _this.emit('socketError', e);
+                errored = true;
+                if (failing) return;
+                if (e.code === 'ECONNREFUSED')
+                    _this.emit('connectionFailed', e);
+                else _this.emit('socketError', e);
             });
 
             SetupMessageParser(client);
@@ -210,6 +238,7 @@ class Peer extends events.EventEmitter {
                 case commands.verack.toString():
                     if (!verack) {
                         verack = true;
+                        failing = false;
                         _this.emit('connected');
                     }
                     break;

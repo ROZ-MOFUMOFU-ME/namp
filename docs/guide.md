@@ -274,7 +274,9 @@ and one submitting one share at 1.0 have done the same work.
 
 New blocks arrive over P2P the moment the daemon sees them (`p2p.enabled`),
 so no `blocknotify` script is needed; `blockRefreshInterval` polling (every
-fifth of the block time unless set) is the fallback.
+fifth of the block time unless set) is the fallback. When the daemon refuses
+or drops the P2P connection (a restart, full connection slots), the pool
+tries again every 30 seconds (`p2p.retryMs`) and logs the first failure only.
 
 Operator commands go through the password-gated admin API (also behind the
 `/admin` page); the password is `website.adminCenter.password`:

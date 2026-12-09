@@ -1228,6 +1228,7 @@ class StratumServer extends events.EventEmitter {
         const stratumClients: any = {};
         const subscriptionCounter = SubscriptionCounter();
         let rebroadcastTimeout: any;
+        let stopped = false;
         // Listening servers, kept so the pool can shut them down (tests, and any
         // graceful shutdown path); the pool itself runs them for its lifetime.
         const listeners: any[] = [];
@@ -1312,6 +1313,13 @@ class StratumServer extends events.EventEmitter {
             }
             /* Some miners will consider the pool dead if it doesn't receive a job for around a minute.
            So every time we broadcast jobs, set a timeout to rebroadcast in X seconds unless cleared. */
+            _this.armRebroadcast();
+        };
+
+        /** Start the countdown to the next 'broadcastTimeout' again. The pool also calls it when a
+         *  rebroadcast got no template (a daemon still loading), which used to end the rebroadcasts. */
+        this.armRebroadcast = function () {
+            if (stopped) return;
             clearTimeout(rebroadcastTimeout);
             rebroadcastTimeout = setTimeout(function () {
                 _this.emit('broadcastTimeout');
@@ -1418,6 +1426,7 @@ class StratumServer extends events.EventEmitter {
 
         /** Stop listening and release the rebroadcast timer. */
         this.stop = function (callback?: () => void) {
+            stopped = true;
             clearTimeout(rebroadcastTimeout);
             for (const id of Object.keys(stratumClients)) {
                 stratumClients[id]?.socket?.destroy();

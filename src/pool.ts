@@ -57,6 +57,7 @@ class Pool extends events.EventEmitter {
         this.stop = function (callback?: () => void) {
             clearInterval(blockPollingInterval);
             blockPollingInterval = undefined;
+            if (_this.peer) _this.peer.stop();
             const stopStratum = () => {
                 if (_this.stratumServer) _this.stratumServer.stop(callback);
                 else callback?.();
@@ -361,7 +362,16 @@ class Pool extends events.EventEmitter {
                 })
                 .on('connectionRejected', function () {
                     emitErrorLog(
-                        'p2p connection failed - likely incorrect p2p magic value'
+                        'p2p connection closed before the handshake: a wrong peerMagic, or the daemon is full or still starting'
+                    );
+                })
+                .on('retrying', function (ms: number) {
+                    const polling = blockPollingMs();
+                    emitWarningLog(
+                        `p2p: trying again every ${ms / 1000} s` +
+                            (polling > 0
+                                ? `; template polling every ${polling} ms finds new blocks meanwhile`
+                                : '')
                     );
                 })
                 .on('disconnected', function () {
@@ -940,7 +950,10 @@ class Pool extends events.EventEmitter {
                         rpcData: any,
                         processedBlock: any
                     ) {
-                        if (error || processedBlock) return;
+                        // No template (the daemon is restarting or loading): try again after the
+                        // same wait instead of ending the rebroadcasts until the next block.
+                        if (error) return _this.stratumServer.armRebroadcast();
+                        if (processedBlock) return;
                         _this.jobManager.updateCurrentJob(rpcData);
                     });
                 })
