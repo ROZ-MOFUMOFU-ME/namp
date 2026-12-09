@@ -24,6 +24,26 @@ const STYLE_CDNS = [
     'https://cdn.jsdelivr.net'
 ];
 
+/**
+ * Write to every live_stats stream (api.ts) and flush it. compress() holds a
+ * response's bytes until it is flushed, so an unflushed write reaches nobody,
+ * and a proxy that sees no bytes for a while closes the stream (nginx:
+ * proxy_read_timeout, 60 s by default).
+ */
+export function pushLiveStats(
+    connections: Record<string, any>,
+    text: string
+): void {
+    for (const uid in connections) {
+        const res = connections[uid];
+        res.write(text);
+        if (typeof res.flush === 'function') res.flush();
+    }
+}
+
+/** An SSE comment: EventSource ignores it, a proxy sees the stream alive. */
+export const LIVE_STATS_KEEPALIVE = ': keep-alive\n\n';
+
 export default function (this: any, logger: Logger) {
     const portalConfig: any = JSON.parse(process.env.portalConfig as string);
     const poolConfigs: any = JSON.parse(process.env.pools as string);
@@ -41,16 +61,19 @@ export default function (this: any, logger: Logger) {
 
     const buildUpdatedWebsite = function () {
         portalStats.getGlobalStats(function () {
-            const statData =
-                'data: ' + JSON.stringify(portalStats.stats) + '\n\n';
-            for (const uid in portalApi.liveStatConnections) {
-                const res = portalApi.liveStatConnections[uid];
-                res.write(statData);
-            }
+            pushLiveStats(
+                portalApi.liveStatConnections,
+                'data: ' + JSON.stringify(portalStats.stats) + '\n\n'
+            );
         });
     };
 
     setInterval(buildUpdatedWebsite, websiteConfig.stats.updateInterval * 1000);
+    // Stats can be minutes apart (updateInterval); a comment every 30 s keeps
+    // the streams open in between.
+    setInterval(function () {
+        pushLiveStats(portalApi.liveStatConnections, LIVE_STATS_KEEPALIVE);
+    }, 30000);
 
     const app = express();
 

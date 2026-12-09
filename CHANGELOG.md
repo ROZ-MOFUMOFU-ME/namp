@@ -5,6 +5,13 @@ generated commit list, this file the summary.
 
 ## Unreleased
 
+- The live stats stream (`/api/live_stats`) delivers its updates. The
+  website compresses its responses, and the periodic stats pushes were
+  written without a flush, so they stayed in the compressor; nginx, seeing
+  no bytes for 60 seconds (`proxy_read_timeout`), closed the stream, and
+  browsers reconnected every minute with only the first snapshot. Every
+  push now flushes, and a comment line every 30 seconds keeps a stream
+  open between updates (`website.stats.updateInterval` can be minutes).
 - One line from outside no longer stops a pool fork. Requests no real
   miner sends threw inside the stratum socket handler, which ends the fork
   and every miner on it; the master starts a new one two seconds later, so
