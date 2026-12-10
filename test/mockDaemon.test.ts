@@ -528,6 +528,26 @@ test('answers the BIP 310 extensions: version rolling and suggested difficulty',
     assert.equal(junk.result, true, 'garbage is acknowledged and ignored');
     assert.equal(asic.difficulty, 0.001);
 
+    // mining.suggest_target is the same request in target form, with the
+    // same port bounds: twice diff1 is difficulty 0.5, and the loosest
+    // target stops at the port's minimum instead of flooding the pool.
+    const DIFF1 =
+        0x00000000ffff0000000000000000000000000000000000000000000000000000n;
+    const half = (DIFF1 * 2n).toString(16).padStart(64, '0');
+    assert.equal(
+        (await asic.call('mining.suggest_target', [half])).result,
+        true
+    );
+    await settle(asic, 0.5);
+    assert.equal(
+        (await asic.call('mining.suggest_target', ['f'.repeat(64)])).result,
+        true
+    );
+    await settle(asic, 0.001);
+    const badTarget = await asic.call('mining.suggest_target', ['xyz']);
+    assert.notEqual(badTarget.error, null, 'a malformed target is refused');
+    assert.equal(asic.difficulty, 0.001);
+
     // A coin without a mask declines version rolling instead of staying silent.
     const plain = await startPool(base + 1, {});
     const declined = await plain.call('mining.configure', [

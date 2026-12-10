@@ -9,9 +9,51 @@ import { listenDualStack, normalizeIp } from './netUtil.ts';
 import * as util from './util.ts';
 
 import varDiff from './varDiff.ts';
-import algos from './algoProperties.ts';
+import algos, { diff1 } from './algoProperties.ts';
 
 const isValidHexRegex = /^[0-9A-Fa-f]+$/;
+
+/**
+ * A difficulty the miner chose itself (mining.suggest_difficulty,
+ * mining.suggest_target, the password's d= and md=), bounded by its port:
+ * varDiff's [minDiff, maxDiff] when the port has one, never below the port's
+ * fixed difficulty otherwise. null when the value is unusable or the port
+ * gives no bound, and then the miner's choice is ignored: a miner must never
+ * get a difficulty below what its port allows (a tiny one makes nearly every
+ * hash a share and floods the pool).
+ */
+export function boundMinerDifficulty(suggested: any, port: any): number | null {
+    const d = Number(suggested);
+    if (!Number.isFinite(d) || d <= 0) return null;
+    const p = port || {};
+    const vd = p.varDiff;
+    const lo = vd && vd.minDiff > 0 ? vd.minDiff : p.diff;
+    const hi = vd && vd.maxDiff > 0 ? vd.maxDiff : Infinity;
+    if (!(lo > 0)) return null;
+    return Math.min(Math.max(d, lo), hi);
+}
+
+/**
+ * The difficulty a mining.suggest_target target stands for: diff1 times the
+ * algorithm's multiplier, divided by the target (hex, at most 64 digits, not
+ * zero). null for anything else.
+ */
+export function difficultyOfTarget(
+    target: any,
+    algorithm: string
+): number | null {
+    if (
+        typeof target !== 'string' ||
+        target.length === 0 ||
+        target.length > 64 ||
+        !isValidHexRegex.test(target)
+    )
+        return null;
+    const t = Number(BigInt(`0x${target}`));
+    if (!(t > 0)) return null;
+    const multiplier = Number((algos as any)[algorithm]?.multiplier) || 1;
+    return (Number(diff1) * multiplier) / t;
+}
 
 const SubscriptionCounter = function () {
     let count = 0;
@@ -806,25 +848,36 @@ class StratumClient extends events.EventEmitter {
                                 0,
                                 passwordArgs[i].indexOf('=')
                             );
+                            // d= (starting difficulty) and md= (minimum
+                            // difficulty) are the miner's own choice, so they
+                            // are bounded by the port like a suggestion.
                             switch (key.toLowerCase()) {
                                 case 'd':
                                     _this.initialDifficulty =
-                                        parseInt(
-                                            passwordArgs[i].substr(
-                                                passwordArgs[i].indexOf('=') + 1
-                                            )
-                                        ) || -1;
-                                    break;
-                                case 'md':
-                                    if (!_this.varDiff) {
-                                        _this.minimumDifficulty =
+                                        boundMinerDifficulty(
                                             parseInt(
                                                 passwordArgs[i].substr(
                                                     passwordArgs[i].indexOf(
                                                         '='
                                                     ) + 1
                                                 )
-                                            ) || -1;
+                                            ),
+                                            options.portConfig
+                                        ) ?? -1;
+                                    break;
+                                case 'md':
+                                    if (!_this.varDiff) {
+                                        _this.minimumDifficulty =
+                                            boundMinerDifficulty(
+                                                parseInt(
+                                                    passwordArgs[i].substr(
+                                                        passwordArgs[i].indexOf(
+                                                            '='
+                                                        ) + 1
+                                                    )
+                                                ),
+                                                options.portConfig
+                                            ) ?? -1;
                                         if (
                                             options.defaultVarDiff &&
                                             _this.minimumDifficulty > -1
@@ -950,11 +1003,20 @@ class StratumClient extends events.EventEmitter {
             });
         }
 
+        // mining.suggest_target: the share target the miner prefers (hex).
+        // It is the difficulty diff1 × multiplier ÷ target and is taken like
+        // mining.suggest_difficulty, bounded by the port. (It used to divide
+        // the difficulty by the target itself, so any target took the
+        // difficulty to almost 0 and every hash counted as a share.)
         function handleSuggestTarget(message: any) {
             const target = Array.isArray(message.params)
                 ? message.params[0]
                 : undefined;
-            if (typeof target !== 'string' || !isValidHexRegex.test(target)) {
+            const difficulty = difficultyOfTarget(
+                target,
+                options.coin && options.coin.algorithm
+            );
+            if (difficulty === null) {
                 sendJson({
                     id: message.id,
                     result: false,
@@ -962,52 +1024,32 @@ class StratumClient extends events.EventEmitter {
                 });
                 return;
             }
-            let zeroPad = 0;
-            for (let i = 0; i < message.params[0].length; i++) {
-                if (i === ('0' as any)) {
-                    zeroPad++;
-                } else {
-                    break;
-                }
-            }
-            const adj = parseInt(`0x${message.params[0].slice(zeroPad, 64)}`);
-            if (adj) {
-                _this.difficulty /= adj;
-            }
             sendJson({
                 id: message.id,
                 result: true,
                 error: null
             });
-        }
-        // The difficulty a miner asks for with mining.suggest_difficulty
-        // (Bitaxe, Braiins OS, NiceHash and most proxies send one), bounded
-        // by the port: varDiff's [minDiff, maxDiff] when the port has one,
-        // never below the port's fixed difficulty otherwise. null when the
-        // request is unusable.
-        function boundSuggestedDifficulty(suggested: any): number | null {
-            const d = Number(suggested);
-            if (!Number.isFinite(d) || d <= 0) return null;
-            const port = options.portConfig || {};
-            const vd = port.varDiff;
-            const lo = vd && vd.minDiff > 0 ? vd.minDiff : port.diff;
-            const hi = vd && vd.maxDiff > 0 ? vd.maxDiff : Infinity;
-            if (!(lo > 0)) return null;
-            return Math.min(Math.max(d, lo), hi);
+            takeSuggestedDifficulty(difficulty);
         }
 
+        // The difficulty a miner asks for with mining.suggest_difficulty
+        // (Bitaxe, Braiins OS, NiceHash and most proxies send one).
         function handleSuggestDifficulty(message: any) {
             sendJson({
                 id: message.id,
                 result: true,
                 error: null
             });
-            const bounded = boundSuggestedDifficulty(
-                message.params && message.params[0]
-            );
+            takeSuggestedDifficulty(message.params && message.params[0]);
+        }
+
+        // A suggested difficulty, bounded by the port (unusable ones are
+        // ignored). Before subscription the value becomes the starting
+        // difficulty; afterwards it takes effect right away with
+        // mining.set_difficulty.
+        function takeSuggestedDifficulty(suggested: any) {
+            const bounded = boundMinerDifficulty(suggested, options.portConfig);
             if (bounded === null) return;
-            // Before subscription the value becomes the starting difficulty;
-            // afterwards it takes effect right away with mining.set_difficulty.
             _this.suggestedDifficulty = bounded;
             if (_this.difficulty > 0 && bounded !== _this.difficulty) {
                 _this.sendDifficulty(bounded);

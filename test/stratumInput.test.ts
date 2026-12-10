@@ -2,7 +2,11 @@ import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
 
-import { Server } from '../src/stratum.ts';
+import {
+    Server,
+    boundMinerDifficulty,
+    difficultyOfTarget
+} from '../src/stratum.ts';
 
 /*
  * What the Bitcoin-style stratum server does with requests no real miner
@@ -167,6 +171,47 @@ test('a usual login still reads the password options', async () => {
     assert.equal((await c.waitFor(2)).result, true);
     assert.equal(seen.clients[0].workerName, 'wallet.rig');
     assert.equal(seen.clients[0].initialDifficulty, 64);
+
+    // d= and md= are the miner's own choice: bounded by the port (diff 8).
+    const low = rawClient(port);
+    await low.connected();
+    low.send({ id: 1, method: 'mining.subscribe', params: ['cpuminer/2.5.1'] });
+    assert.equal((await low.waitFor(1)).error, null);
+    low.send({
+        id: 2,
+        method: 'mining.authorize',
+        params: ['wallet.low', 'd=1,md=2']
+    });
+    assert.equal((await low.waitFor(2)).result, true);
+    assert.equal(seen.clients[1].initialDifficulty, 8);
+    assert.equal(seen.clients[1].minimumDifficulty, 8);
+});
+
+test('a difficulty the miner picks never goes below its port', () => {
+    const fixed = { diff: 8 };
+    const ranged = { diff: 16, varDiff: { minDiff: 8, maxDiff: 64 } };
+    assert.equal(boundMinerDifficulty(1, fixed), 8);
+    assert.equal(boundMinerDifficulty(1e6, fixed), 1e6);
+    assert.equal(boundMinerDifficulty(0.0001, ranged), 8);
+    assert.equal(boundMinerDifficulty(1000, ranged), 64);
+    assert.equal(boundMinerDifficulty(32, ranged), 32);
+    for (const bad of [0, -1, NaN, Infinity, 'x', undefined, null])
+        assert.equal(boundMinerDifficulty(bad, fixed), null, String(bad));
+    assert.equal(boundMinerDifficulty(32, {}), null, 'no bound known');
+
+    // mining.suggest_target: diff1 × the algorithm's multiplier ÷ target.
+    const DIFF1 =
+        0x00000000ffff0000000000000000000000000000000000000000000000000000n;
+    const hex = (n: bigint) => n.toString(16).padStart(64, '0');
+    assert.equal(difficultyOfTarget(hex(DIFF1), 'sha256'), 1);
+    assert.equal(difficultyOfTarget(hex(DIFF1 * 2n), 'sha256'), 0.5);
+    assert.equal(difficultyOfTarget(hex(DIFF1), 'scrypt'), 65536);
+    assert.ok(
+        difficultyOfTarget('f'.repeat(64), 'sha256')! < 1e-9,
+        'the loosest target is a tiny difficulty, which the port bound stops'
+    );
+    for (const bad of ['', '0'.repeat(64), 'f'.repeat(65), 'xyz', 5, undefined])
+        assert.equal(difficultyOfTarget(bad, 'sha256'), null, String(bad));
 });
 
 test('a handler that throws costs its own connection, not the process', async () => {
