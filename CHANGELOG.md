@@ -62,6 +62,46 @@ generated commit list, this file the summary.
   "invalid params" reply (a miner that sends no password is authorized
   with an empty one), and whatever a handler still cannot take closes only
   the sender's connection, as does anything else in the same packet.
+- One hash counts as one share. There were two ways to have it counted
+  again. A `mining.submit` was compared with the earlier ones as text, while
+  the hash is made from the bytes: the same extranonce2 in another mix of
+  upper and lower case, or with other characters that are not hex at its end
+  (the conversion stops there, so they change nothing), passed as a new
+  share, as often as a miner liked. The three fields must now be hex
+  (anything else gets "invalid params") and are compared in lower case;
+  Ethash ports compare the nonce and the mix hash by value, whatever the
+  case, `0x` or leading zeros. And every fork and every server of a pool
+  counted its extranonces up from one of only 32 places, so two forks gave
+  out the same ones after about every 30th start, and a hash found for one
+  could be submitted to the other as well. They now start at a random place
+  in the 32 bits.
+- Ethash: a solution counts once for the whole pool, and only if Ethash was
+  done for it. There is no extranonce, and nodes that mine to the same
+  address usually hand out the same header, so one solution could be
+  submitted to every fork and every server of a pool and was credited at
+  each. Redis now keeps the solutions counted for a work until an hour after
+  the last one (`<coin>:solutions:<header>`), and a share is credited the
+  first time its solution comes in. The share and the block are decided
+  apart: a block that one server's node refuses and another's accepts is one
+  share and one block, whichever comes first, and a second solution of a work
+  that already gave a block is no longer dropped with its share. And a share
+  that was not a block candidate was checked with keccak alone, so mixes
+  invented until that hash cleared the boundary were credited too; every
+  share now gets the check against the epoch's cache (about 2 ms a share).
+  Upgrade all servers of a pool together: one that still runs the older
+  version counts repeats and invented mixes as before.
+- A found block is recorded whatever its finder's name holds. Half of a
+  surrogate pair (`\ud800`, which JSON can carry) made the script that records
+  a block fail, at once and at every retry from `unrecorded-blocks/`.
+- KawPow next to an Ethash coin: when both were in the same epoch number and
+  the Ethash coin came first, KawPow took over its epoch cache, part of which
+  depends on the algorithm, and every hash of that process was wrong.
+- Ethereum Classic: the check against the epoch's cache knows its DAG. Since
+  block 11,700,000 (ECIP-1099) an epoch lasts 60000 blocks but the DAG's seed
+  still changes every 30000; the check took the seed of the epoch's number,
+  so it turned down every block an Etchash pool solved ("mix hash does not
+  match the DAG"). Run `npm run rebuild:native` when upgrading such a pool:
+  with the old addon it would now turn down every share.
 - Stats no longer reads the whole share window and the whole pending set
   on every update. The window holds one entry per share (about 150 per
   connection in 10 minutes at a 4-second share target), so its read grew

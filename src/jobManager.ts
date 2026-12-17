@@ -11,17 +11,20 @@ import algos, {
     getCoinbaseHasher
 } from './algoProperties.ts';
 
-// Unique extranonce per subscriber
+// Unique extranonce per subscriber. Every fork and every server of a pool
+// counts on its own, from a random place in the 32 bits: two that hand out the
+// same extranonce would both count the same hash. (An instanceId, from 1 to 31
+// and another for each, starts a process at its own multiple of 2^27.)
 class ExtraNonceCounter {
     [key: string]: any;
 
     constructor(configInstanceId?: number) {
-        const instanceId =
-            configInstanceId || crypto.randomBytes(4).readUInt32LE(0);
-        let counter = instanceId << 27;
+        let counter = configInstanceId
+            ? configInstanceId << 27
+            : crypto.randomBytes(4).readUInt32LE(0);
 
         this.next = function () {
-            const extraNonce = util.packUInt32BE(Math.abs(counter++));
+            const extraNonce = util.packUInt32BE(counter++ >>> 0);
             return extraNonce.toString('hex');
         };
 

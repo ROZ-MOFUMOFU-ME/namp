@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 
 import EthashJobManager, {
     boundaryForDifficulty,
@@ -7,6 +8,7 @@ import EthashJobManager, {
     networkDifficultyOf,
     shareTargetFor,
     epochOf,
+    seedEpochOf,
     DEFAULT_EPOCH_LENGTH,
     ETCHASH_EPOCH_LENGTH
 } from '../src/ethashJobManager.ts';
@@ -17,6 +19,8 @@ import EthashJobManager, {
  * Real work captured from a live VirBiCoin daemon (Gvbc 1.9.38, chain 329)
  * so the shapes are the ones a daemon actually sends.
  */
+
+const native = createRequire(import.meta.url)('../native/index.cjs');
 
 const WORK: any[] = [
     '0xded75f7eca9e5f37d930dedace3ca48f0de82d261dfa4cd7e549ecac4efb10d7',
@@ -34,6 +38,17 @@ function makeManager(options: any = {}) {
         events.logs.push({ severity, message })
     );
     return { jm, events };
+}
+
+/** What a miner submits for `nonce` (16 hex digits): the mix is the DAG's. */
+function mined(nonce: string, work: any[] = WORK) {
+    const out = native.ethash_hash(
+        Buffer.from(work[0].slice(2), 'hex'),
+        Buffer.from(nonce.slice(2), 'hex').reverse(),
+        epochOf(Number(work[3]))
+    );
+    const mixHash = '0x' + out.subarray(32).toString('hex');
+    return { headerHash: work[0], nonce, mixHash };
 }
 
 test('boundaryForDifficulty scales the 256-bit space', () => {
@@ -67,8 +82,35 @@ test('epoch length follows the chain: Ethash 30000, Etchash 60000', () => {
     assert.equal(epochOf(DEFAULT_EPOCH_LENGTH - 1), 0);
     assert.equal(epochOf(DEFAULT_EPOCH_LENGTH), 1);
     assert.equal(epochOf(2499753), 83);
-    // ECIP-1099 halves DAG growth by doubling the epoch length.
+    // ECIP-1099 halves DAG growth by doubling the epoch length. The DAG's
+    // seed still changes every 30000 blocks: an epoch keeps its first.
     assert.equal(epochOf(2499753, ETCHASH_EPOCH_LENGTH), 41);
+    assert.equal(seedEpochOf(2499753, ETCHASH_EPOCH_LENGTH), 82);
+    assert.equal(seedEpochOf(2499753), 83, 'one and the same for Ethash');
+});
+
+test('a share of an Etchash chain is checked against the DAG it was mined on', () => {
+    const { jm } = makeManager({ epochLength: ETCHASH_EPOCH_LENGTH });
+    jm.processWork([WORK[0], WORK[1], WORK[2], '0x' + (120000).toString(16)]);
+    const submit = (epoch: number, seedEpoch: number) => {
+        const out = native.ethash_hash(
+            Buffer.from(WORK[0].slice(2), 'hex'),
+            Buffer.from('0102030405060708', 'hex').reverse(),
+            epoch,
+            seedEpoch
+        );
+        return jm.processShare({
+            headerHash: WORK[0],
+            nonce: '0x0102030405060708',
+            mixHash: '0x' + out.subarray(32).toString('hex'),
+            difficulty: 1e-9
+        });
+    };
+    assert.deepEqual(submit(2, 2).error, [
+        23,
+        'mix hash does not match the DAG'
+    ]);
+    assert.equal(submit(2, 4).valid, true);
 });
 
 test('accepts fresh work and ignores a repeat of the same header', () => {
@@ -179,9 +221,7 @@ test('accepts a share that clears the miner difficulty and reports it', () => {
     // Difficulty low enough that any hash clears it: this exercises the
     // accept path and the emitted share, not proof-of-work luck.
     const result = jm.processShare({
-        headerHash: WORK[0],
-        nonce: '0x0102030405060708',
-        mixHash: '0x' + '22'.repeat(32),
+        ...mined('0x0102030405060708'),
         difficulty: 1e-9,
         worker: '0xminer.rig1'
     });
@@ -202,45 +242,106 @@ test('accepts a share that clears the miner difficulty and reports it', () => {
 test('rejects the same solution submitted twice', () => {
     const { jm } = makeManager();
     jm.processWork(WORK);
-    const share = {
-        headerHash: WORK[0],
-        nonce: '0x0102030405060708',
-        mixHash: '0x' + '22'.repeat(32),
-        difficulty: 1e-9
-    };
+    const share = { ...mined('0x0102030405060708'), difficulty: 1e-9 };
 
     assert.equal(jm.processShare(share).valid, true);
     assert.deepEqual(jm.processShare(share).error, [22, 'duplicate share']);
 
     // New work clears the ledger: the same nonce is legitimate against it.
-    jm.processWork([
+    const next = [
         WORK[0].replace('0xde', '0xab'),
         WORK[1],
         WORK[2],
         '0x2624aa'
-    ]);
+    ];
+    jm.processWork(next);
     assert.equal(
         jm.processShare({
-            ...share,
-            headerHash: WORK[0].replace('0xde', '0xab')
+            ...mined('0x0102030405060708', next),
+            difficulty: 1e-9
         }).valid,
         true
     );
 });
 
-test('a block candidate must survive the cache-backed DAG check', () => {
-    // A boundary of all-ff makes every share a "candidate", which forces the
-    // full verification — and an invented mix cannot pass it.
-    const { jm } = makeManager();
-    jm.processWork([WORK[0], WORK[1], '0x' + 'ff'.repeat(32), '0x1']);
+test('rejects the same solution in another spelling', () => {
+    const { jm, events } = makeManager();
+    jm.processWork(WORK);
+    const submit = (nonce: string, mixHash: string) =>
+        jm.processShare({
+            headerHash: WORK[0],
+            nonce,
+            mixHash,
+            difficulty: 1e-9
+        });
 
-    const result = jm.processShare({
+    // A nonce whose mix starts with a zero byte, which can be left out too.
+    const mix = mined('0x00000000000002c3').mixHash.slice(2);
+    assert.ok(mix.startsWith('00'));
+    const first = submit('0x00000000000002c3', '0x' + mix);
+    assert.equal(first.valid, true);
+    for (const [nonce, mixHash] of [
+        ['0x00000000000002C3', '0x' + mix],
+        ['00000000000002c3', mix],
+        ['0x2c3', '0x' + mix],
+        ['0x02c3', '0x' + mix],
+        ['0x00000000000002c3', '0x' + mix.toUpperCase()],
+        ['0x00000000000002c3', '0x' + mix.slice(2)]
+    ])
+        assert.deepEqual(
+            submit(nonce, mixHash).error,
+            [22, 'duplicate share'],
+            `${nonce} ${mixHash}`
+        );
+    assert.equal(events.shares.length, 1);
+
+    // Another server of the pool names it the same, however it is spelled
+    // there; another nonce is another solution.
+    const other = makeManager().jm;
+    other.processWork(WORK);
+    const there = other.processShare({
         headerHash: WORK[0],
-        nonce: '0x0102030405060708',
-        mixHash: '0x' + '22'.repeat(32),
+        nonce: '0x2C3',
+        mixHash: mix.toUpperCase(),
         difficulty: 1e-9
     });
-    assert.deepEqual(result.error, [23, 'mix hash does not match the DAG']);
+    assert.deepEqual(there.solution, {
+        work: WORK[0].slice(2),
+        nonce: 'c302000000000000' // its bytes as they are hashed
+    });
+    assert.deepEqual(there.solution, first.solution);
+    const second = submit(
+        '0x00000000000002c4',
+        mined('0x00000000000002c4').mixHash
+    );
+    assert.equal(second.valid, true);
+    assert.notDeepEqual(second.solution, first.solution);
+});
+
+test('an invented mix is neither a share nor a block', () => {
+    // At this difficulty any hash clears the boundary, so the keccak-only
+    // check lets an invented mix through: whoever sends it has done no Ethash.
+    // It must fail as an ordinary share, not only as a block candidate, which
+    // the all-ff network boundary makes of every share.
+    for (const boundary of [WORK[2], '0x' + 'ff'.repeat(32)]) {
+        const { jm, events } = makeManager();
+        jm.processWork([WORK[0], WORK[1], boundary, WORK[3]]);
+        const real = mined('0x0102030405060708');
+        for (const mixHash of [
+            '0x' + '22'.repeat(32),
+            real.mixHash.replace(/.$/, (c) => (c === '0' ? '1' : '0'))
+        ])
+            assert.deepEqual(
+                jm.processShare({ ...real, mixHash, difficulty: 1e-9 }).error,
+                [23, 'mix hash does not match the DAG']
+            );
+        assert.equal(events.shares.length, 0);
+
+        // The nonce is not used up by that: its real mix still counts.
+        const result = jm.processShare({ ...real, difficulty: 1e-9 });
+        assert.equal(result.valid, true);
+        assert.equal(result.isBlockCandidate, boundary !== WORK[2]);
+    }
 });
 
 test('a share for the previous work survives a rotation (stale window)', () => {
@@ -258,9 +359,7 @@ test('a share for the previous work survives a rotation (stale window)', () => {
     jm.processWork(rotated);
 
     const result = jm.processShare({
-        headerHash: WORK[0], // the previous header
-        nonce: '0x0102030405060708',
-        mixHash: '0x' + '22'.repeat(32),
+        ...mined('0x0102030405060708'), // the previous header
         difficulty: 1e-9
     });
     assert.equal(result.valid, true);
@@ -270,9 +369,7 @@ test('a share for the previous work survives a rotation (stale window)', () => {
 
     // The freshest work is not stale.
     const fresh = jm.processShare({
-        headerHash: rotated[0],
-        nonce: '0x0102030405060708',
-        mixHash: '0x' + '22'.repeat(32),
+        ...mined('0x0102030405060708', rotated),
         difficulty: 1e-9
     });
     assert.equal(fresh.isStale, false);
@@ -281,12 +378,7 @@ test('a share for the previous work survives a rotation (stale window)', () => {
 test('duplicates are tracked per work across rotations', () => {
     const { jm } = makeManager();
     jm.processWork(WORK);
-    const share = {
-        headerHash: WORK[0],
-        nonce: '0x0102030405060708',
-        mixHash: '0x' + '22'.repeat(32),
-        difficulty: 1e-9
-    };
+    const share = { ...mined('0x0102030405060708'), difficulty: 1e-9 };
     assert.equal(jm.processShare(share).valid, true);
 
     // A rotation must not reset the previous work's duplicate ledger.
@@ -324,22 +416,17 @@ test('work evicted from the window is genuinely stale', () => {
     assert.deepEqual(result.error, [21, 'job not found']);
 });
 
-test('a stale addon degrades the achieved-difficulty display, not the share', async () => {
+test('a stale addon degrades the achieved-difficulty display, not the share', () => {
     // Operators pull new JS without rebuilding the .node binary; the display
     // helper may be missing. The share must still validate — this crashed the
     // whole fork in production.
-    const { createRequire } = await import('node:module');
-    const require = createRequire(import.meta.url);
-    const native = require('../native/index.cjs');
     const original = native.ethash_final_hash;
     delete native.ethash_final_hash;
     try {
         const { jm } = makeManager();
         jm.processWork(WORK);
         const result = jm.processShare({
-            headerHash: WORK[0],
-            nonce: '0x0102030405060708',
-            mixHash: '0x' + '22'.repeat(32),
+            ...mined('0x0102030405060708'),
             difficulty: 1e-9
         });
         assert.equal(result.valid, true);
@@ -385,16 +472,13 @@ test('a port above the network difficulty is capped when shares are checked', ()
     assert.deepEqual(result.error, [23, 'mix hash does not match the DAG']);
 });
 
-test('a capped share is accepted and credited at the network difficulty', async () => {
+test('a capped share is accepted and credited at the network difficulty', () => {
     // Mined for real at epoch 0 so the DAG check passes. The port asks for
     // 1e15 while the network boundary is the share's own final hash: without
     // the cap this block solution would bounce as "low difficulty share".
-    const { createRequire } = await import('node:module');
-    const require = createRequire(import.meta.url);
-    const mh = require('../native/index.cjs');
     const header = Buffer.alloc(32, 0x11);
     const nonce = Buffer.alloc(8, 0x33);
-    const out = mh.ethash_hash(header, nonce, 0);
+    const out = native.ethash_hash(header, nonce, 0);
     const finalHash: Buffer = out.subarray(0, 32);
     const headerHex = '0x' + header.toString('hex');
 

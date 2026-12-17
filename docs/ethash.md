@@ -111,18 +111,31 @@ to IPv4 when refused). Open the ports in both firewall families.
 
 ## How a share is checked
 
-Share validation is two-tier, which is what keeps a pool both fast and honest:
+Every share, block candidate or not, has to pass two checks:
 
-1. **Every share** gets a keccak-only check against the miner's boundary — no
-   DAG, no cache, microseconds.
-2. **Only a block candidate** pays for the cache-backed check that proves the
-   mix really came from the DAG. A miner cannot invent a mix that survives it,
-   and the pool never relays garbage to the network. The epoch's light cache
-   is built once (about a second) and kept, so the candidates that follow
-   cost a few milliseconds each.
+1. A keccak-only check against the miner's boundary — no DAG, no cache,
+   microseconds. It turns most bad shares away.
+2. The cache-backed check that proves the mix really came from the DAG. A
+   miner can invent a mix that passes the first check, with no Ethash done,
+   but not one that survives this. The epoch's light cache is built once
+   (about a second) and kept; after that the check costs about 2 ms a share.
 
-Only after that does the pool call `eth_submitWork`, and anything other than a
-literal `true` counts as a rejection.
+Only then is the share credited or, when it clears the network boundary too,
+handed to `eth_submitWork`, where anything other than a literal `true` counts
+as a rejection.
+
+An Ethash solution is not tied to a connection: there is no extranonce, and
+nodes that mine to the same address usually hand out the same header. One
+solution is therefore good at every fork and every server of a pool, and Redis
+keeps it from being counted more than once: `<coin>:solutions:<header>` holds
+the solutions counted for a work until an hour after the last one. A repeat
+that reaches another process is answered with `true` like any share, but not
+credited, and the log says so.
+
+The share and the block are counted apart. When one server's node refuses a
+block that another's accepts, the solution is one share and one block. Two
+solutions of the same work are two shares, but only the first becomes a pending
+block.
 
 ## Block maturity and payouts
 

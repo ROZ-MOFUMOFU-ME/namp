@@ -159,7 +159,9 @@ class EthashPool extends events.EventEmitter {
                     difficulty: result.difficulty,
                     isBlockCandidate: false,
                     isStale: result.isStale,
-                    shareDiff: result.shareDiff
+                    shareDiff: result.shareDiff,
+                    height: result.work.height,
+                    solution: result.solution
                 });
                 callback?.(result);
                 return result;
@@ -192,7 +194,8 @@ class EthashPool extends events.EventEmitter {
                             isBlockCandidate: true,
                             isStale: result.isStale,
                             shareDiff: result.shareDiff,
-                            height: work.height
+                            height: work.height,
+                            solution: result.solution
                         },
                         accepted
                     );

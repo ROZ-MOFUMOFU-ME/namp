@@ -946,12 +946,17 @@ class StratumClient extends events.EventEmitter {
             }
             // Worker name, job id, extranonce2, ntime and nonce: five strings
             // (a sixth, the version bits, is checked below when it is used).
+            // The last three are hex and go on in lower case: the duplicate
+            // check compares text, so a share must have one spelling only.
             if (
                 !Array.isArray(message.params) ||
                 message.params.length < 5 ||
                 !message.params
                     .slice(0, 5)
-                    .every((p: any) => typeof p === 'string')
+                    .every((p: any) => typeof p === 'string') ||
+                !message.params
+                    .slice(2, 5)
+                    .every((p: any) => isValidHexRegex.test(p))
             ) {
                 sendJson({
                     id: message.id,
@@ -964,7 +969,7 @@ class StratumClient extends events.EventEmitter {
             const params: any = {
                 name: message.params[0],
                 jobId: message.params[1],
-                extraNonce2: message.params[2],
+                extraNonce2: message.params[2].toLowerCase(),
                 nTime: message.params[3].toLowerCase(),
                 nonce: message.params[4].toLowerCase()
             };

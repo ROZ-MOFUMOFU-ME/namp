@@ -120,10 +120,17 @@ interface MultiHashing {
         mixHash: Buffer,
         nonce: Buffer,
         boundary: Buffer,
-        epoch: number
+        epoch: number,
+        /** The epoch of the DAG's seed: Etchash only (twice the epoch). */
+        seedEpoch?: number
     ): boolean;
     /** 64 bytes: final hash followed by the mix hash. */
-    ethash_hash(headerHash: Buffer, nonce: Buffer, epoch: number): Buffer;
+    ethash_hash(
+        headerHash: Buffer,
+        nonce: Buffer,
+        epoch: number,
+        seedEpoch?: number
+    ): Buffer;
     ethash_final_hash(headerHash: Buffer, mixHash: Buffer, nonce: Buffer): Buffer;
     /** 64 bytes: final hash followed by the mix hash. */
     kawpow(headerHash: Buffer, nonce: Buffer, height: number): Buffer;

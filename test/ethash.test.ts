@@ -2,6 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
+import {
+    epochOf,
+    seedEpochOf,
+    ETCHASH_EPOCH_LENGTH
+} from '../src/ethashJobManager.ts';
+
 const require = createRequire(import.meta.url);
 const multiHashing = require('../native/index.cjs');
 
@@ -12,12 +18,12 @@ const multiHashing = require('../native/index.cjs');
  *
  *   ethash_verify_final(header, mix, nonce, boundary)
  *       keccak only, no cache. Cheap, but it trusts the submitted mix.
- *   ethash_verify(header, mix, nonce, boundary, height)
+ *   ethash_verify(header, mix, nonce, boundary, epoch, seedEpoch?)
  *       rebuilds the epoch's light cache and proves the mix really came from
  *       the DAG, which is what stops a miner from inventing one.
  *
- * Etchash is the same algorithm with ECIP-1099's halved epoch length; the
- * caller passes the epoch-adjusted height.
+ * Etchash is the same algorithm with epochs twice as long (ECIP-1099). Only
+ * the DAG's seed keeps changing every 30000 blocks, hence seedEpoch.
  */
 
 const header = Buffer.alloc(32, 0x11);
@@ -169,5 +175,62 @@ test('agrees with geth on a real sealed block (canonical ground truth)', () => {
     assert.ok(
         multiHashing.ethash_hash(header, nonce, 0).subarray(32).equals(gethMix),
         'our DAG derivation must produce the mix geth sealed'
+    );
+});
+
+test('agrees with Ethereum Classic on both sides of its epoch change', () => {
+    // Blocks of the live chain (the header hash is the one miners solve).
+    // From block 11,700,000 on (ECIP-1099) an epoch lasts 60000 blocks while
+    // the DAG's seed still changes every 30000. With the epoch's own seed the
+    // full check turned down every real solution of the chain since then.
+    const blocks = [
+        {
+            height: 11700000,
+            header: 'b7fe8a02f0ab33c406a8c3e06798d76a976b6bba71caf160c457567dc127045f',
+            nonce: '69710a743181b923',
+            mix: '5f688fe8043392fd60d661edd5744dcb3d557042d3e472e7a708294c34216fb8',
+            difficulty: 54416969350628n
+        },
+        {
+            height: 25941742,
+            header: '70ed83d481ebf7014032d4959dae8fd2edbd40a6c683ae8ab21315a2b7799fed',
+            nonce: 'c4e4f2025f81251f',
+            mix: '7cc586605dbc79b6b6588ab472a4589b4e85881a7f2022ee12599c504bd7c141',
+            difficulty: 2213999022264724n
+        }
+    ];
+    for (const { height, header, nonce, mix, difficulty } of blocks) {
+        const verify = (epoch: number, seedEpoch?: number) =>
+            multiHashing.ethash_verify(
+                Buffer.from(header, 'hex'),
+                Buffer.from(mix, 'hex'),
+                Buffer.from(nonce, 'hex').reverse(),
+                Buffer.from(
+                    ((2n ** 256n - 1n) / difficulty)
+                        .toString(16)
+                        .padStart(64, '0'),
+                    'hex'
+                ),
+                epoch,
+                seedEpoch
+            );
+        const epoch = epochOf(height, ETCHASH_EPOCH_LENGTH);
+        const seedEpoch = seedEpochOf(height, ETCHASH_EPOCH_LENGTH);
+        assert.equal(seedEpoch, 2 * epoch);
+        assert.equal(verify(epoch, seedEpoch), true, `block ${height}`);
+        assert.equal(verify(epoch), false, 'not with the seed of its number');
+    }
+});
+
+test('KawPow does not take the epoch cache of an Ethash coin', () => {
+    // Both in epoch 3 (KawPow's have 7500 blocks). The expected hash and mix
+    // are those of a process that only ever does KawPow.
+    multiHashing.ethash_hash(Buffer.alloc(32, 7), Buffer.alloc(8, 1), 3);
+    assert.equal(
+        multiHashing
+            .kawpow(Buffer.alloc(32, 9), Buffer.alloc(8, 5), 3 * 7500 + 10)
+            .toString('hex'),
+        '6ea53212ae474b61f7ce8e3950f796ba47cd199f5582df6174388462b0acef75' +
+            'd5f26a8b2bf4e05158d0c069dfb5f2e88a81976681e4c091b7cd96cb9c6ba684'
     );
 });

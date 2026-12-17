@@ -69,6 +69,7 @@ extern "C"
 }
 
 #include "kawpow.hpp"
+#include "ethash/ethash-internal.hpp"
 #include "ethash/keccak.h"
 
 // zr5.h defines a WIDTH macro, which would rewrite the template parameter of
@@ -526,30 +527,47 @@ DECLARE_FUNC(yespower_0_5_R8G)
  * second or more to build. A pool verifies a block candidate per share on a
  * small chain, and building the cache on every call stalled the event loop
  * for that long each time: work polling and job pushes queued behind it,
- * and miners kept solving headers the chain had left behind. The cache is a
- * function of the epoch number alone (not of the dataset-parents setting),
- * so Ethash and KawPow callers share it; the few most recent epochs cover
- * every chain a process serves.
+ * and miners kept solving headers the chain had left behind. The few most
+ * recent epochs cover every chain a process serves.
+ *
+ * A context belongs to its epoch number, its seed and the dataset parents it
+ * was made with (ethash_full_dataset_item_parents, which the caller sets): the
+ * ProgPoW L1 cache in it is made of dataset items, so KawPow (512 parents)
+ * cannot use the one of an Ethash coin (256) in the same epoch.
+ *
+ * The seed moves on every 30000 blocks on every Ethash chain. Etchash
+ * (ECIP-1099) has epochs twice as long, so there it is the seed of twice the
+ * epoch number; everywhere else seed_epoch is the epoch number.
  */
-static const ethash::epoch_context *cached_epoch_context(int epoch_number)
+static const ethash::epoch_context *cached_epoch_context(int epoch_number, int seed_epoch)
 {
-    static std::deque<ethash::epoch_context_ptr> recent;
+    struct entry
+    {
+        int seed_epoch;
+        int parents;
+        ethash::epoch_context_ptr context;
+    };
+    static std::deque<entry> recent;
     for (size_t i = 0; i < recent.size(); i++)
     {
-        if (recent[i]->epoch_number == epoch_number)
+        if (recent[i].context->epoch_number == epoch_number && recent[i].seed_epoch == seed_epoch &&
+            recent[i].parents == ethash_full_dataset_item_parents)
         {
             if (i > 0)
                 std::swap(recent[0], recent[i]);
-            return recent[0].get();
+            return recent[0].context.get();
         }
     }
-    ethash::epoch_context_ptr context = ethash::create_epoch_context(epoch_number);
+    ethash::epoch_context_ptr context = {
+        ethash::generic::create_epoch_context(
+            ethash::build_light_cache, epoch_number, false, seed_epoch),
+        ethash_destroy_epoch_context};
     if (!context)
         return nullptr;
-    recent.push_front(std::move(context));
+    recent.push_front({seed_epoch, ethash_full_dataset_item_parents, std::move(context)});
     while (recent.size() > 3)
         recent.pop_back();
-    return recent[0].get();
+    return recent[0].context.get();
 }
 
 DECLARE_FUNC(kawpow)
@@ -591,7 +609,8 @@ DECLARE_FUNC(kawpow)
 
     // KawPow semantics: 7500-block epochs, 512 dataset parents.
     ethash_full_dataset_item_parents = 512;
-    const auto *context = cached_epoch_context(ethash::get_epoch_number(height));
+    const int epoch = ethash::get_epoch_number(height);
+    const auto *context = cached_epoch_context(epoch, epoch);
     if (!context)
         RETURN_EXCEPT("Could not allocate the epoch context.");
     const auto result = progpow::k_hash(*context, height, hash, nonce);
@@ -611,14 +630,20 @@ DECLARE_FUNC(kawpow)
  *   ethash_verify_final(headerHash, mixHash, nonce, boundary) -> bool
  *       keccak-only, no cache: the cheap check that the submitted mix
  *       produces a hash under the share target.
- *   ethash_verify(headerHash, mixHash, nonce, boundary, epoch) -> bool
+ *   ethash_verify(headerHash, mixHash, nonce, boundary, epoch, seedEpoch?) -> bool
  *       full verification against the epoch's light cache: proves the mix
  *       itself was derived from the DAG, which the cheap check cannot.
  *
- * The caller passes the EPOCH NUMBER (height / epochLength) directly, which
- * is what makes Ethash (30000) and Etchash (60000, ECIP-1099) share one
- * implementation.
+ * The caller passes the EPOCH NUMBER (height / epochLength), which gives the
+ * sizes, and, where it is not the same, the epoch of the seed (height / 30000
+ * at the start of the epoch): that is what makes Ethash (30000) and Etchash
+ * (60000, ECIP-1099) share one implementation.
  */
+static uint32_t seed_epoch_argument(Nan::NAN_METHOD_ARGS_TYPE info, int index, uint32_t epoch)
+{
+    return info[index]->IsUint32() ? Nan::To<uint32_t>(info[index]).ToChecked() : epoch;
+}
+
 DECLARE_FUNC(ethash_verify_final)
 {
     if (info.Length() < 4)
@@ -655,7 +680,7 @@ DECLARE_FUNC(ethash_verify_final)
 DECLARE_FUNC(ethash_verify)
 {
     if (info.Length() < 5)
-        RETURN_EXCEPT("You must provide 5 arguments: headerHash, mixHash, nonce, boundary, height.");
+        RETURN_EXCEPT("You must provide 5 arguments: headerHash, mixHash, nonce, boundary, epoch.");
 
     Local<Object> obj_header = Nan::To<Object>(info[0]).ToLocalChecked();
     Local<Object> obj_mix = Nan::To<Object>(info[1]).ToLocalChecked();
@@ -684,11 +709,12 @@ DECLARE_FUNC(ethash_verify)
     std::memcpy((uint8_t *)&nonce, Buffer::Data(obj_nonce), 8);
 
     const uint32_t epoch = Nan::To<uint32_t>(info[4]).ToChecked();
+    const uint32_t seed_epoch = seed_epoch_argument(info, 5, epoch);
     // Classic Ethash: 256 dataset parents (KawPow's 512 gives different mixes
     // — geth rejected nothing, our verifier rejected everything, and this
     // constant was the whole story).
     ethash_full_dataset_item_parents = 256;
-    const auto *context = cached_epoch_context((int)epoch);
+    const auto *context = cached_epoch_context((int)epoch, (int)seed_epoch);
     if (!context)
         RETURN_EXCEPT("Could not allocate the epoch context.");
     const bool ok = ethash::e_verify(*context, header, mix, nonce, boundary);
@@ -704,7 +730,7 @@ DECLARE_FUNC(ethash_verify)
 DECLARE_FUNC(ethash_hash)
 {
     if (info.Length() < 3)
-        RETURN_EXCEPT("You must provide 3 arguments: headerHash, nonce, height.");
+        RETURN_EXCEPT("You must provide 3 arguments: headerHash, nonce, epoch.");
 
     Local<Object> obj_header = Nan::To<Object>(info[0]).ToLocalChecked();
     Local<Object> obj_nonce = Nan::To<Object>(info[1]).ToLocalChecked();
@@ -723,8 +749,9 @@ DECLARE_FUNC(ethash_hash)
     std::memcpy((uint8_t *)&nonce, Buffer::Data(obj_nonce), 8);
 
     const uint32_t epoch = Nan::To<uint32_t>(info[2]).ToChecked();
+    const uint32_t seed_epoch = seed_epoch_argument(info, 3, epoch);
     ethash_full_dataset_item_parents = 256;
-    const auto *context = cached_epoch_context((int)epoch);
+    const auto *context = cached_epoch_context((int)epoch, (int)seed_epoch);
     if (!context)
         RETURN_EXCEPT("Could not allocate the epoch context.");
     const auto result = ethash::e_hash(*context, header, nonce);

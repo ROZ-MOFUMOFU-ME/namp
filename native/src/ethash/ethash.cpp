@@ -135,8 +135,10 @@ void build_light_cache(
     }
 }
 
+/// The sizes follow epoch_number, the contents the seed of seed_epoch. The two
+/// are the same except for Etchash (ECIP-1099), whose epochs span two seeds.
 epoch_context_full* create_epoch_context(
-    build_light_cache_fn build_fn, int epoch_number, bool full) noexcept
+    build_light_cache_fn build_fn, int epoch_number, bool full, int seed_epoch) noexcept
 {
     static_assert(sizeof(epoch_context_full) < sizeof(hash512), "epoch_context too big");
     static constexpr size_t context_alloc_size = sizeof(hash512);
@@ -155,7 +157,7 @@ epoch_context_full* create_epoch_context(
         return nullptr;  // Signal out-of-memory by returning null pointer.
 
     hash512* const light_cache = reinterpret_cast<hash512*>(alloc_data + context_alloc_size);
-    const hash256 epoch_seed = calculate_epoch_seed(epoch_number);
+    const hash256 epoch_seed = calculate_epoch_seed(seed_epoch);
     build_fn(light_cache, light_cache_num_items, epoch_seed);
 
     uint32_t* const l1_cache =
@@ -401,12 +403,12 @@ int ethash_calculate_full_dataset_num_items(int epoch_number) noexcept
 
 epoch_context* ethash_create_epoch_context(int epoch_number) noexcept
 {
-    return generic::create_epoch_context(build_light_cache, epoch_number, false);
+    return generic::create_epoch_context(build_light_cache, epoch_number, false, epoch_number);
 }
 
 epoch_context_full* ethash_create_epoch_context_full(int epoch_number) noexcept
 {
-    return generic::create_epoch_context(build_light_cache, epoch_number, true);
+    return generic::create_epoch_context(build_light_cache, epoch_number, true, epoch_number);
 }
 
 void ethash_destroy_epoch_context_full(epoch_context_full* context) noexcept

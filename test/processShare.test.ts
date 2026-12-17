@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert';
+import crypto from 'node:crypto';
 
 import JobManager from '../src/jobManager.ts';
 import * as util from '../src/util.ts';
@@ -220,6 +221,40 @@ test('reports a block candidate with its hash and serialized block', () => {
         share.blockHash,
         'block hash must be the hash of the serialized block header'
     );
+});
+
+test('forks of a pool do not start at the same extranonce', (t) => {
+    const start = (instanceId?: number) =>
+        new (JobManager as any)({ instanceId, coin: { algorithm: 'sha256' } })
+            .extraNonceCounter;
+
+    // Two forks that hand out one extranonce both count the same hash. They
+    // used to start at one of 32 places (5 random bits), so two of them often
+    // did; now anywhere in the 32 bits.
+    const starts = Array.from({ length: 64 }, () => start().next());
+    assert.strictEqual(new Set(starts).size, 64);
+    assert.ok(
+        starts.some((s) => parseInt(s, 16) % 2 ** 27 !== 0),
+        'the low 27 bits are random too'
+    );
+
+    // The count goes on from 0 after the last of the 32 bits.
+    t.mock.method(crypto, 'randomBytes', () => Buffer.from('feffffff', 'hex'));
+    const counter = start();
+    assert.deepStrictEqual(
+        [1, 2, 3, 4].map(() => counter.next()),
+        ['fffffffe', 'ffffffff', '00000000', '00000001']
+    );
+
+    // A configured instance keeps its own range, also from 16 up.
+    for (const [id, first, second] of [
+        [1, '08000000', '08000001'],
+        [16, '80000000', '80000001'],
+        [31, 'f8000000', 'f8000001']
+    ] as Array<[number, string, string]>) {
+        const own = start(id);
+        assert.deepStrictEqual([own.next(), own.next()], [first, second]);
+    }
 });
 
 test('the coinbase commits the submitted extranonces', () => {

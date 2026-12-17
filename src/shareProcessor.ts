@@ -46,27 +46,53 @@ const RETRY_AFTER_MS = 60 * 1000;
 // How long Redis remembers a recorded block. It only has to outlast the file,
 // which is retried every few seconds while Redis takes writes.
 const RECORDED_MARK_TTL_S = 7 * 24 * 60 * 60;
+// How long it remembers the solutions of a work after the last one came. A
+// server takes solutions of its node's last few works, so on a chain that moves
+// this is far longer than one can still come in. Where nothing has moved and no
+// one has mined for that long, a miner who comes back must be credited.
+const SOLUTIONS_TTL_S = 60 * 60;
 
 /*
- * A found block's writes, run once: the first run records the block and sets
- * the mark (KEYS[1]); a repeat finds the mark and does nothing. The commands
- * (ARGV[1], JSON) run as in MULTI, where one failing command does not stop the
+ * Counts a share and records a block, each of them once; the two are decided
+ * apart. A solution that one server's node refused and another's accepted is
+ * one share and a block, in whatever order the two come in.
+ *
+ * - The share commands (ARGV[1]) belong to the solution ARGV[3] of a work, and
+ *   run when the work's set (KEYS[1]) does not hold it yet. An Ethash solution
+ *   is good at every process of the pool: there is no extranonce to tie it to
+ *   one connection, and nodes that mine to the same address hand out the same
+ *   header, so a miner could send one solution to each server.
+ * - The block commands (ARGV[2]) run unless the block has its mark (KEYS[2]).
+ *
+ * The commands run as in MULTI, where one failing command does not stop the
  * rest, except that a RENAME of a key that does not exist is skipped
- * (timesCurrent only exists for PPLNT). Returns 1 when this run recorded the
- * block, 0 for a repeat, followed by the errors of failed commands.
+ * (timesCurrent only exists for PPLNT). They are decoded before anything is
+ * written. Returns {share, block, errors of failed commands...}: 1 when this
+ * run did it, 0 for a repeat or when there was nothing to do.
  */
-const RECORD_BLOCK_SCRIPT = `
-if redis.call('EXISTS', KEYS[1]) == 1 then return {0} end
-local result = {1}
-for _, command in ipairs(cjson.decode(ARGV[1])) do
-    if string.lower(command[1]) ~= 'rename' or redis.call('EXISTS', command[2]) == 1 then
-        local reply = redis.pcall(unpack(command))
-        if type(reply) == 'table' and reply.err then
-            table.insert(result, command[1] .. ' ' .. command[2] .. ': ' .. reply.err)
+const COUNT_ONCE_SCRIPT = `
+local share, block = cjson.decode(ARGV[1]), cjson.decode(ARGV[2])
+local result = {0, 0}
+local function run(commands)
+    for _, command in ipairs(commands) do
+        if string.lower(command[1]) ~= 'rename' or redis.call('EXISTS', command[2]) == 1 then
+            local reply = redis.pcall(unpack(command))
+            if type(reply) == 'table' and reply.err then
+                table.insert(result, command[1] .. ' ' .. command[2] .. ': ' .. reply.err)
+            end
         end
     end
 end
-redis.call('SET', KEYS[1], '1', 'EX', ARGV[2])
+if ARGV[3] ~= '' then
+    result[1] = redis.call('SADD', KEYS[1], ARGV[3])
+    redis.call('EXPIRE', KEYS[1], ARGV[4])
+    if result[1] == 1 then run(share) end
+end
+if #block > 0 and redis.call('EXISTS', KEYS[2]) == 0 then
+    result[2] = 1
+    run(block)
+    redis.call('SET', KEYS[2], '1', 'EX', ARGV[5])
+end
 return result
 `;
 
@@ -271,10 +297,10 @@ export default function (
     function writeJournal(record: any) {
         fs.mkdirSync(journalDir, { recursive: true });
         const name =
-            `${coin}-${record.height}-${record.blockHash}`.replace(
-                /[^\w.-]/g,
-                '_'
-            ) + '.json';
+            [coin, record.height, record.blockHash, record.solution?.nonce]
+                .filter((part) => part !== undefined)
+                .join('-')
+                .replace(/[^\w.-]/g, '_') + '.json';
         const file = path.join(journalDir, name);
         // Written whole, then renamed, so a reader never sees half a file.
         fs.writeFileSync(file + '.tmp', JSON.stringify(record) + '\n', {
@@ -284,17 +310,41 @@ export default function (
         return file;
     }
 
-    function writeBlock(record: any, file: string | null, isRetry: boolean) {
+    /** As text; half a surrogate pair would not pass the script's decoder. */
+    function asText(commands: Array<Array<string | number>>) {
+        return commands.map((command) =>
+            command.map((value) => Buffer.from(String(value)).toString())
+        );
+    }
+
+    function countOnce(
+        share: Array<Array<string | number>>,
+        solution: { work: string; nonce: string } | undefined,
+        block: Array<Array<string | number>>,
+        blockHash: string
+    ) {
         return sendRawCommand(connection, [
             'EVAL',
-            RECORD_BLOCK_SCRIPT,
-            '1',
-            coin + ':recordedBlock:' + record.blockHash,
-            JSON.stringify(record.commands),
+            COUNT_ONCE_SCRIPT,
+            '2',
+            `${coin}:solutions:${solution ? solution.work : ''}`,
+            `${coin}:recordedBlock:${blockHash}`,
+            JSON.stringify(asText(share)),
+            JSON.stringify(asText(block)),
+            solution ? solution.nonce : '',
+            String(SOLUTIONS_TTL_S),
             String(RECORDED_MARK_TTL_S)
-        ])
-            .then(function (reply: any) {
-                const [recorded, ...errors] = reply as [number, ...string[]];
+        ]) as Promise<unknown> as Promise<[number, number, ...string[]]>;
+    }
+
+    function writeBlock(record: any, file: string | null, isRetry: boolean) {
+        return countOnce(
+            record.share || [],
+            record.solution,
+            record.commands,
+            record.blockHash
+        )
+            .then(function ([, recorded, ...errors]) {
                 if (errors.length) {
                     logger.error(
                         logSystem,
@@ -311,6 +361,14 @@ export default function (
                         `Block ${record.height} recorded from ${file}; it had not reached Redis`
                     );
                 }
+                if (!isRetry && recorded === 0) {
+                    logger.warning(
+                        logSystem,
+                        logComponent,
+                        logSubCat,
+                        `Block ${record.height} not recorded: the pool has recorded one of the same work before`
+                    );
+                }
                 if (file) fs.rmSync(file, { force: true });
             })
             .catch(function (err: any) {
@@ -324,17 +382,33 @@ export default function (
             });
     }
 
+    /*
+     * Without a solution (the shares of a Bitcoin-type pool are tied to their
+     * connection) the block share's own commands are part of `block`.
+     */
     function recordBlock(
-        height: number,
-        blockHash: string,
-        commands: Array<Array<string | number>>
+        shareData: any,
+        share: Array<Array<string | number>>,
+        block: Array<Array<string | number>>
     ) {
-        const record = {
-            coin,
-            height,
-            blockHash,
-            commands: commands.map((command) => command.map(String))
-        };
+        const { height, blockHash, solution } = shareData;
+        const commands = (list: Array<Array<string | number>>) =>
+            list.map((command) => command.map(String));
+        const record = solution
+            ? {
+                  coin,
+                  height,
+                  blockHash,
+                  solution,
+                  share: commands(share),
+                  commands: commands(block)
+              }
+            : {
+                  coin,
+                  height,
+                  blockHash,
+                  commands: commands([...share, ...block])
+              };
         let file: string | null = null;
         try {
             file = writeJournal(record);
@@ -389,12 +463,47 @@ export default function (
         }
     }
 
+    function countSolution(
+        shareData: any,
+        commands: Array<Array<string | number>>
+    ) {
+        countOnce(commands, shareData.solution, [], '')
+            .then(function ([counted, , ...errors]) {
+                if (errors.length) {
+                    logger.error(
+                        logSystem,
+                        logComponent,
+                        logSubCat,
+                        `Counting a share had errors: ${errors.join('; ')}`
+                    );
+                }
+                if (counted !== 1) {
+                    logger.warning(
+                        logSystem,
+                        logComponent,
+                        logSubCat,
+                        `Share by ${shareData.worker} [${shareData.ip}] not counted: the pool has counted the same solution before`
+                    );
+                }
+            })
+            .catch(function (err: any) {
+                logger.error(
+                    logSystem,
+                    logComponent,
+                    logSubCat,
+                    `Error counting a share: ${(err && err.message) || err}`
+                );
+            });
+    }
+
     this.handleShare = function (
         isValidShare: boolean,
         isValidBlock: boolean,
         shareData: any
     ) {
+        // What counts the share, and what records the block that it is.
         const redisCommands: Array<Array<string | number>> = [];
+        const blockCommands: Array<Array<string | number>> = [];
 
         if (isValidShare) {
             redisCommands.push([
@@ -454,9 +563,10 @@ export default function (
 
         if (isValidBlock) {
             // roundCurrent is created by the valid-share hincrbyfloat above (a
-            // block share is always a valid share), so renaming it in the same
-            // run is safe.
-            redisCommands.push([
+            // block share is always a valid share), which runs before this: in
+            // the same script, or earlier when another server counted the
+            // solution.
+            blockCommands.push([
                 'rename',
                 coin + ':shares:roundCurrent',
                 coin + ':shares:round' + shareData.height
@@ -465,12 +575,12 @@ export default function (
             // process) may not exist -- e.g. a block found before any non-block
             // share recreated it for the round, or a PROP pool. The block
             // script skips a RENAME of a missing key.
-            redisCommands.push([
+            blockCommands.push([
                 'rename',
                 coin + ':shares:timesCurrent',
                 coin + ':shares:times' + shareData.height
             ]);
-            redisCommands.push([
+            blockCommands.push([
                 'sadd',
                 coin + ':blocksPending',
                 [
@@ -486,14 +596,14 @@ export default function (
                 // just LPUSH'd above, so it is included). The payment processor
                 // reads/deletes coin:shares:pplnsRound<height>. COPY needs Redis
                 // 6.2+ (already required); REPLACE guards a retried block.
-                redisCommands.push([
+                blockCommands.push([
                     'copy',
                     coin + ':shares:pplnsWindow',
                     coin + ':shares:pplnsRound' + shareData.height,
                     'REPLACE'
                 ]);
             }
-            redisCommands.push(['hincrby', coin + ':stats', 'validBlocks', 1]);
+            blockCommands.push(['hincrby', coin + ':stats', 'validBlocks', 1]);
         } else if (shareData.blockHash) {
             redisCommands.push([
                 'hincrby',
@@ -534,7 +644,9 @@ export default function (
         };
 
         if (isValidBlock) {
-            recordBlock(shareData.height, shareData.blockHash, redisCommands);
+            recordBlock(shareData, redisCommands, blockCommands);
+        } else if (isValidShare && shareData.solution) {
+            countSolution(shareData, redisCommands);
         } else {
             execCommands(connection, redisCommands).catch(logMultiError);
         }

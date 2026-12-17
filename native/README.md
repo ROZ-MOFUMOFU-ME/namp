@@ -67,8 +67,8 @@ These check what a miner submitted rather than hashing a header.
 | Export                                                              | Returns                                                    |
 | ------------------------------------------------------------------- | ---------------------------------------------------------- |
 | `ethash_verify_final(headerHash, mixHash, nonce, boundary)`         | `boolean` — keccak-only check against the boundary          |
-| `ethash_verify(headerHash, mixHash, nonce, boundary, epoch)`        | `boolean` — also proves the mix came from the DAG (epoch cache) |
-| `ethash_hash(headerHash, nonce, epoch)`                             | 64 bytes: final hash ‖ mix hash (miner side, used by tests)  |
+| `ethash_verify(headerHash, mixHash, nonce, boundary, epoch, seedEpoch?)` | `boolean` — also proves the mix came from the DAG (epoch cache) |
+| `ethash_hash(headerHash, nonce, epoch, seedEpoch?)`                 | 64 bytes: final hash ‖ mix hash (miner side, used by tests)  |
 | `ethash_final_hash(headerHash, mixHash, nonce)`                     | 32 bytes: the final hash (for reporting a share's difficulty) |
 | `kawpow(headerHash, nonce, height)`                                 | 64 bytes: final hash ‖ mix hash                             |
 | `equihash_verify(header, solution, personalization, n, k)`          | `boolean`                                                  |
@@ -77,7 +77,10 @@ Hashes are 32-byte buffers, the nonce an 8-byte little-endian buffer. The
 epoch's light cache (16 MB + 128 KB per epoch) is built on first use and the
 three most recent are kept, so a verification costs milliseconds after the
 first one of an epoch. Ethash and KawPow share the cache; the chain's
-dataset-parents setting (256 or 512) is applied per call.
+dataset-parents setting (256 or 512) is applied per call. `epoch` is the
+height over the epoch length (30000, Etchash 60000); `seedEpoch`, for Etchash
+only, is twice that, because the DAG's seed changes every 30000 blocks on
+every chain.
 
 ## Build
 

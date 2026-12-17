@@ -351,6 +351,203 @@ test('PPS buffers each share for the per-share payout', async (t) => {
 });
 
 /*
+ * An Ethash solution is good at every server of a pool (the same header, no
+ * extranonce), so it is counted by what it is, not by where it came in. A
+ * server's node may refuse the block that another's accepts: the share and the
+ * block are counted once each, whatever comes first.
+ */
+
+const RIG = 'MinerAddress.rig1';
+const solved = (work: string, nonce: string, overrides: any = {}) =>
+    shareOf({
+        solution: { work, nonce },
+        blockHash: work,
+        txHash: nonce,
+        ...overrides
+    });
+/** handleShare's writes are in once its connection has answered this. */
+const written = (processor: any) => processor.connection.ping();
+/** What the rig has in the closed round of height 4321 and in the open one. */
+const credited = async () => [
+    await redis.hGet(`${COIN}:shares:round4321`, RIG),
+    await redis.hGet(`${COIN}:shares:roundCurrent`, RIG)
+];
+
+test('one solution is counted once, whichever server of the pool takes it', async (t) => {
+    if (!available) return t.skip(`no Redis on ${HOST}:${PORT}`);
+
+    const servers = [makeProcessor('pplns'), makeProcessor('pplns')];
+    for (const nonce of ['n1', 'n2'])
+        for (const server of [...servers, ...servers])
+            server.handleShare(
+                true,
+                false,
+                solved('h1', nonce, { blockHash: undefined })
+            );
+    for (const server of servers) await written(server);
+
+    assert.deepEqual(await credited(), [null, '32'], 'two of difficulty 16');
+    assert.equal(await redis.hGet(`${COIN}:stats`, 'validShares'), '2');
+    assert.equal(await redis.lLen(`${COIN}:shares:pplnsWindow`), 2);
+});
+
+for (const [name, answers] of Object.entries({
+    'accepted, then refused': [true, false],
+    'refused, then accepted': [false, true],
+    'accepted twice': [true, true],
+    'refused twice, then accepted, then refused': [false, false, true, false]
+}))
+    test(`a solution whose block is ${name} is one share and one block`, async (t) => {
+        if (!available) return t.skip(`no Redis on ${HOST}:${PORT}`);
+
+        for (const accepted of answers) {
+            const server = makeProcessor('pplns');
+            server.handleShare(true, accepted, solved('h1', 'n1'));
+            await written(server);
+        }
+
+        assert.deepEqual(await credited(), ['16', null], 'the new round');
+        assert.deepEqual(
+            await redis.lRange(`${COIN}:shares:pplnsWindow`, 0, -1),
+            [`${RIG}:16`]
+        );
+        assert.deepEqual(
+            await redis.lRange(`${COIN}:shares:pplnsRound4321`, 0, -1),
+            [`${RIG}:16`]
+        );
+        assert.equal(await redis.sCard(`${COIN}:blocksPending`), 1);
+        const stats = await redis.hGetAll(`${COIN}:stats`);
+        assert.equal(stats.validShares, '1');
+        assert.equal(stats.validBlocks, '1');
+        assert.equal(await redis.zCard(`${COIN}:hashrate`), 1);
+        await until(() => journalFiles().length === 0);
+    });
+
+test('two solutions of one work are two shares and one block', async (t) => {
+    if (!available) return t.skip(`no Redis on ${HOST}:${PORT}`);
+
+    for (const nonce of ['n1', 'n2']) {
+        const server = makeProcessor();
+        server.handleShare(true, true, solved('h1', nonce));
+        await written(server);
+    }
+    assert.deepEqual(await credited(), ['16', '16']);
+    const [pending, ...more] = await redis.sMembers(`${COIN}:blocksPending`);
+    assert.equal(more.length, 0);
+    assert.deepEqual(pending.split(':').slice(0, 2), ['h1', 'n1']);
+});
+
+test('the solutions of a work are kept until an hour after the last one', async (t) => {
+    if (!available) return t.skip(`no Redis on ${HOST}:${PORT}`);
+
+    const server = makeProcessor();
+    const key = `${COIN}:solutions:h1`;
+    const share = async (nonce: string) => {
+        server.handleShare(
+            true,
+            false,
+            solved('h1', nonce, { blockHash: undefined })
+        );
+        await written(server);
+        return redis.ttl(key);
+    };
+    const first = await share('n1');
+    assert.ok(first > 3500 && first <= 3600, `${first} s`);
+    await redis.expire(key, 100);
+    assert.ok((await share('n2')) > 3500);
+    assert.deepEqual(await credited(), [null, '32']);
+
+    // Nothing moved for longer than that and no one mined: who comes back to
+    // the same work is credited, be it with a solution from before.
+    await redis.del(key);
+    await share('n1');
+    assert.deepEqual(await credited(), [null, '48']);
+});
+
+test('a worker name that is not whole text loses neither the share nor the block', async (t) => {
+    if (!available) return t.skip(`no Redis on ${HOST}:${PORT}`);
+
+    // Half a surrogate pair: JSON carries it, the script's decoder does not.
+    const worker = 'rig\ud800"\\\u0000';
+    const server = makeProcessor();
+    server.handleShare(
+        true,
+        false,
+        solved('h1', 'n1', { worker, blockHash: undefined })
+    );
+    server.handleShare(true, true, solved('h1', 'n2', { worker }));
+    server.handleShare(true, true, shareOf({ worker, blockHash: 'bh' }));
+    await written(server);
+    const name = 'rig\ufffd"\\\u0000';
+    assert.deepEqual(await redis.hKeys(`${COIN}:shares:round4321`), [name]);
+    assert.equal(await redis.hGet(`${COIN}:stats`, 'validShares'), '3');
+    assert.equal(await redis.hGet(`${COIN}:stats`, 'validBlocks'), '2');
+    await until(() => journalFiles().length === 0);
+});
+
+test('a file of the version before this one is recorded, whatever its worker is called', async (t) => {
+    if (!available) return t.skip(`no Redis on ${HOST}:${PORT}`);
+
+    fs.mkdirSync(journalDir, { recursive: true });
+    const file = path.join(journalDir, `${COIN}-4321-bh.json`);
+    const round = `${COIN}:shares:round`;
+    fs.writeFileSync(
+        file,
+        JSON.stringify({
+            coin: COIN,
+            height: 4321,
+            blockHash: 'bh',
+            commands: [
+                ['hincrbyfloat', `${round}Current`, 'rig\ud800', '16'],
+                ['rename', `${round}Current`, `${round}4321`],
+                ['sadd', `${COIN}:blocksPending`, 'bh:tx:4321:rig\ud800:1']
+            ]
+        })
+    );
+    const minutesAgo = (Date.now() - 2 * 60 * 1000) / 1000;
+    fs.utimesSync(file, minutesAgo, minutesAgo);
+    makeProcessor(undefined, {}, { checkIntervalMs: 50 });
+    await until(() => journalFiles().length === 0);
+    assert.deepEqual(await redis.hGetAll(`${round}4321`), {
+        'rig\ufffd': '16'
+    });
+    assert.equal(await redis.sCard(`${COIN}:blocksPending`), 1);
+});
+
+test('a found block that waited in a file does not count its share again', async (t) => {
+    if (!available) return t.skip(`no Redis on ${HOST}:${PORT}`);
+
+    const link = await relay();
+    const first = makeProcessor(
+        undefined,
+        {},
+        { port: link.port, checkIntervalMs: 50 }
+    );
+    await until(() => first.isRecording());
+    await link.cut();
+    await until(() => !first.connection.isReady);
+    first.handleShare(true, true, solved('h1', 'n1'));
+    first.handleShare(true, true, solved('h1', 'n2'));
+    first.connection.destroy();
+    const files = journalFiles();
+    assert.equal(files.length, 2, 'a file for each solution');
+
+    // Another server's node had refused one of them.
+    const second = makeProcessor(undefined, {}, { checkIntervalMs: 50 });
+    second.handleShare(true, false, solved('h1', 'n1'));
+    await written(second);
+    const minutesAgo = (Date.now() - 2 * 60 * 1000) / 1000;
+    for (const name of files)
+        fs.utimesSync(path.join(journalDir, name), minutesAgo, minutesAgo);
+    await until(() => journalFiles().length === 0);
+    assert.equal(await redis.sCard(`${COIN}:blocksPending`), 1);
+    assert.equal(await redis.hGet(`${COIN}:stats`, 'validBlocks'), '1');
+    assert.equal(await redis.hGet(`${COIN}:stats`, 'validShares'), '2');
+    const [closed, open] = (await credited()).map(Number);
+    assert.equal(closed + open, 32);
+});
+
+/*
  * Taking shares only while they can be recorded (2026-12-02: two pools whose
  * Redis address had stopped answering kept mining for four hours, and the
  * restart that fixed the address dropped every block they had found).

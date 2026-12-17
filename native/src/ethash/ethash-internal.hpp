@@ -61,7 +61,7 @@ void build_light_cache(
     hash_fn_512 hash_fn, hash512 cache[], int num_items, const hash256& seed) noexcept;
 
 epoch_context_full* create_epoch_context(
-    build_light_cache_fn build_fn, int epoch_number, bool full) noexcept;
+    build_light_cache_fn build_fn, int epoch_number, bool full, int seed_epoch) noexcept;
 
 }  // namespace generic
 

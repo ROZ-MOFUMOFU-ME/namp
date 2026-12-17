@@ -1,9 +1,12 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { createRequire } from 'node:module';
 import net from 'node:net';
 
 import { createEthashPool } from '../src/ethashPool.ts';
+
+const native = createRequire(import.meta.url)('../native/index.cjs');
 
 /*
  * Ethash pool against a mock geth-family daemon.
@@ -169,12 +172,17 @@ test('an ordinary share is reported without touching the daemon', async () => {
         shares.push({ data, accepted })
     );
 
+    const mined = native.ethash_hash(
+        Buffer.from(HEADER.slice(2), 'hex'),
+        Buffer.from('0102030405060708', 'hex').reverse(),
+        83 // the epoch of height 0x2624a9
+    );
     const result = await new Promise<any>((resolve) =>
         pool.processShare(
             {
                 headerHash: HEADER,
                 nonce: '0x0102030405060708',
-                mixHash: '0x' + '22'.repeat(32),
+                mixHash: '0x' + mined.subarray(32).toString('hex'),
                 difficulty: 1e-9,
                 worker: '0xminer.rig1'
             },
@@ -186,6 +194,12 @@ test('an ordinary share is reported without touching the daemon', async () => {
     assert.equal(result.isBlockCandidate, false);
     assert.equal(shares.length, 1);
     assert.equal(shares[0].data.worker, '0xminer.rig1');
+    // What shareProcessor needs to count it once for the whole pool.
+    assert.equal(shares[0].data.height, 0x2624a9);
+    assert.deepEqual(shares[0].data.solution, {
+        work: HEADER.slice(2),
+        nonce: '0807060504030201' // its bytes as they are hashed
+    });
     assert.equal(
         state.submitted.length,
         0,
@@ -426,11 +440,7 @@ test('pushes new work to connected miners when the daemon moves on', async () =>
 test('accepts a genuine DAG-derived share through the stratum port', async () => {
     // The negative paths are covered above; this is the positive one, mined
     // for real: the mix comes from the epoch cache, so it survives the
-    // cache-backed check the pool runs on candidates.
-    const { createRequire } = await import('node:module');
-    const require = createRequire(import.meta.url);
-    const mh = require('../native/index.cjs');
-
+    // cache-backed check.
     const height = 1;
     const epoch = 0; // the native calls take the epoch, not the height
     const state: MockState = {
@@ -456,7 +466,7 @@ test('accepts a genuine DAG-derived share through the stratum port', async () =>
     for (let n = 0; n < 500 && !solved; n++) {
         const nonce = Buffer.alloc(8);
         nonce.writeUInt32LE(n, 0);
-        const out = mh.ethash_hash(headerBuf, nonce, epoch);
+        const out = native.ethash_hash(headerBuf, nonce, epoch);
         if (BigInt('0x' + out.subarray(0, 32).toString('hex')) <= boundary) {
             solved = {
                 nonce: '0x' + Buffer.from(nonce).reverse().toString('hex'),
@@ -487,6 +497,8 @@ test('accepts a genuine DAG-derived share through the stratum port', async () =>
         'the solved block reached the daemon'
     );
     assert.deepEqual(state.submitted[0], [solved!.nonce, HEADER, solved!.mix]);
+    assert.equal(shares[0].height, height);
+    assert.ok(shares[0].solution, 'a block carries its solution too');
 });
 
 test('varDiff retargets a miner and the next push carries the new boundary', async () => {

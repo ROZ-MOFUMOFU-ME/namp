@@ -155,6 +155,54 @@ test('requests no miner sends get an error reply, and the miner stays connected'
     assert.equal(seen.malformed.length, 0);
 });
 
+test('a share has one spelling', async () => {
+    const port = 5100 + (process.pid % 100);
+    const seen = await startServer(port);
+
+    const c = rawClient(port);
+    await c.connected();
+    c.send({ id: 1, method: 'mining.subscribe', params: [] });
+    assert.equal((await c.waitFor(1)).error, null);
+    c.send({ id: 2, method: 'mining.authorize', params: ['wallet.rig', 'x'] });
+    assert.equal((await c.waitFor(2)).result, true);
+
+    // The duplicate check compares text, the hash is made from the bytes:
+    // each of these is the same hash as the plain spelling, so each must
+    // reach the check as the same text, or not at all.
+    const submit = (id: number, en2: string, nTime: string, nonce: string) =>
+        c.send({
+            id,
+            method: 'mining.submit',
+            params: ['wallet.rig', 'job', en2, nTime, nonce]
+        });
+    submit(3, '00abcdef', '5f5e1000', 'abcdef01');
+    submit(4, '00ABCDEF', '5F5E1000', 'ABCDEF01');
+    submit(5, '00aBcDeF', '5f5e1000', 'abcdef01');
+    for (const id of [3, 4, 5])
+        assert.equal((await c.waitFor(id)).result, true, String(id));
+    const spellings = seen.submits.map(
+        (s) => s.extraNonce2 + s.nTime + s.nonce
+    );
+    assert.deepEqual(spellings, Array(3).fill('00abcdef5f5e1000abcdef01'));
+
+    // Buffer.from(text, 'hex') stops at the first character that is not hex.
+    const odd: Array<[string, string, string]> = [
+        ['00abcdzz', '5f5e1000', 'abcdef01'],
+        ['00abcde ', '5f5e1000', 'abcdef01'],
+        ['0xabcdef', '5f5e1000', 'abcdef01'],
+        ['', '5f5e1000', 'abcdef01'],
+        ['00abcdef', '5f5e10zz', 'abcdef01'],
+        ['00abcdef', '5f5e1000', 'abcdef0g'],
+        ['00abcdef', '5f5e1000', 'abcdef01\n']
+    ];
+    for (const [i, [en2, nTime, nonce]] of odd.entries()) {
+        submit(10 + i, en2, nTime, nonce);
+        const reply = await c.waitFor(10 + i);
+        assert.deepEqual(reply.error, INVALID, JSON.stringify(odd[i]));
+    }
+    assert.equal(seen.submits.length, 3, 'none of them reached the pool');
+});
+
 test('a usual login still reads the password options', async () => {
     const port = 4900 + (process.pid % 100);
     const seen = await startServer(port);

@@ -15,10 +15,13 @@ const multiHashing = require('../native/index.cjs');
  *   eth_getWork    -> [headerHash, seedHash, boundary, blockNumber]
  *   eth_submitWork <- [nonce, headerHash, mixHash]
  *
- * So this lives beside jobManager rather than inside it. Share checking is
- * two-tier, mirroring the native exports: every share gets the keccak-only
- * check against the miner's boundary, and only a block candidate pays for the
- * cache-backed check that proves the mix really came from the DAG.
+ * So this lives beside jobManager rather than inside it. Every share gets the
+ * two checks of the native exports: first keccak alone against the miner's
+ * boundary (microseconds, and it turns most bad shares away), then the
+ * cache-backed one (about 2 ms), which proves that the mix came from the DAG.
+ * That proof is not for block candidates only: one can invent mixes until the
+ * keccak clears the boundary, with no Ethash done at all, and such a share
+ * must not be credited.
  */
 
 /** Ethash epoch length; Etchash (ECIP-1099) halves the DAG growth by doubling it. */
@@ -130,6 +133,18 @@ export function epochOf(
 }
 
 /**
+ * The epoch whose seed the DAG at `height` grows from. The seed changes every
+ * 30000 blocks on every chain; an Etchash epoch spans two of them and takes
+ * the first. The same as epochOf() for Ethash.
+ */
+export function seedEpochOf(
+    height: number,
+    epochLength = DEFAULT_EPOCH_LENGTH
+): number {
+    return epochOf(epochOf(height, epochLength) * epochLength);
+}
+
+/**
  * Tracks the daemon's current work and validates submissions against it.
  * Emits 'newWork' when the daemon moves to a new header.
  */
@@ -200,8 +215,9 @@ class EthashJobManager extends events.EventEmitter {
          * (capped at the network boundary, see shareTargetFor).
          *
          * Returns { error } on rejection, or { valid: true, isBlockCandidate,
-         * difficulty } — the caller submits candidates with eth_submitWork and
-         * credits the share at `difficulty`.
+         * difficulty, solution } — the caller submits candidates with
+         * eth_submitWork and credits the share at `difficulty`, once for each
+         * `solution`.
          */
         this.processShare = function (share: {
             headerHash: string;
@@ -230,7 +246,10 @@ class EthashJobManager extends events.EventEmitter {
                 return { error: [20, e.message] };
             }
 
-            const key = `${share.nonce}:${share.mixHash}`;
+            // The values, not the text: a hex number has many spellings. The
+            // ledger here is this process's; shareProcessor.ts checks the
+            // solution again for the whole pool before it is counted.
+            const key = `${nonce.toString('hex')}:${mix.toString('hex')}`;
             if (work.submissions.has(key))
                 return { error: [22, 'duplicate share'] };
             work.submissions.add(key);
@@ -245,6 +264,18 @@ class EthashJobManager extends events.EventEmitter {
                 )
             ) {
                 return { error: [23, 'low difficulty share'] };
+            }
+            if (
+                !multiHashing.ethash_verify(
+                    header,
+                    mix,
+                    nonce,
+                    target.boundary,
+                    epochOf(work.height, epochLength),
+                    seedEpochOf(work.height, epochLength)
+                )
+            ) {
+                return { error: [23, 'mix hash does not match the DAG'] };
             }
 
             // The difficulty this share actually achieved (2^256 / final hash):
@@ -266,20 +297,6 @@ class EthashJobManager extends events.EventEmitter {
                 networkBoundary
             );
 
-            if (isBlockCandidate) {
-                // Only a candidate is worth the epoch cache: this is the check that
-                // proves the mix came from the DAG rather than being invented.
-                const proven = multiHashing.ethash_verify(
-                    header,
-                    mix,
-                    nonce,
-                    networkBoundary,
-                    epochOf(work.height, epochLength)
-                );
-                if (!proven)
-                    return { error: [23, 'mix hash does not match the DAG'] };
-            }
-
             _this.emit('share', {
                 worker: share.worker,
                 height: work.height,
@@ -298,6 +315,12 @@ class EthashJobManager extends events.EventEmitter {
                 isStale,
                 shareDiff,
                 work,
+                // what the share proves, once for the pool: the mix follows
+                // from these two, or the check above had failed
+                solution: {
+                    work: header.toString('hex'),
+                    nonce: nonce.toString('hex')
+                },
                 difficulty: target.difficulty
             };
         };
