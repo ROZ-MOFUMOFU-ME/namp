@@ -1,7 +1,8 @@
 import test, { before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import http from 'node:http';
-import net from 'node:net';
+import type net from 'node:net';
 import { createClient } from 'redis';
 
 import setupEthashPayments, {
@@ -12,11 +13,12 @@ import setupEthashPayments, {
     parseRewardRecipients,
     percentOfWei
 } from '../src/ethashPaymentProcessor.ts';
+import { brokenWay } from './helpers/brokenRedis.ts';
 
 /*
  * Ethash payment processing: the open-ethereum-pool model — resolve each
  * pending candidate against the chain (canonical / uncle / orphan), credit
- * balances in wei, pay out with eth_sendTransaction.
+ * balances in wei, pay out with a transaction that the node signs first.
  *
  * Real Redis on REDIS_TEST_PORT (default 6399, skipped when absent, CI runs
  * one); the chain side is a mock geth answering the exact RPCs the processor
@@ -52,19 +54,38 @@ interface ChainState {
     blocks: Record<number, any>;
     uncles: Record<string, any>;
     receipts: Record<string, any>;
+    /** The transactions that the node took. */
     sent: any[];
     unlockCalls: any[];
     unlockAccepts: boolean;
-    /** What becomes of the answer to eth_sendTransaction. */
-    payout?: 'refused' | 'broken off' | 'not JSON';
+    /** The raw transactions that it was asked to send, taken or not. */
+    asked?: string[];
+    /** What becomes of the answer to eth_sendRawTransaction. */
+    payout?: 'refused' | 'broken off' | 'not JSON' | 'already known';
+    /** A transaction whose answer is lost did not get in. */
+    forgets?: boolean;
+    /** After such an answer it goes away, until `down` is taken back. */
+    stops?: boolean;
+    down?: boolean;
+    /** Methods that fail, as while the node is busy. */
+    fails?: string[];
+    /** The nonces below are used: since that height. */
+    used?: { nonce: number; height: number };
+    /** What else happens before it answers. */
+    meanwhile?: (method: string) => Promise<unknown> | undefined;
 }
+
+const hashOf = (raw: string) =>
+    '0xdd' + createHash('sha256').update(raw).digest('hex').slice(2);
 
 function startMockGeth(state: ChainState): Promise<http.Server> {
     const server = http.createServer((req, res) => {
         let body = '';
         req.on('data', (c) => (body += c));
-        req.on('end', () => {
+        req.on('end', async () => {
+            if (state.down) return void req.socket.destroy();
             const call = JSON.parse(body);
+            await state.meanwhile?.(call.method);
             let result: any = null;
             let error: any = null;
             switch (call.method) {
@@ -99,8 +120,57 @@ function startMockGeth(state: ChainState): Promise<http.Server> {
                     if (state.unlockAccepts) result = true;
                     else error = { code: -32000, message: 'could not decrypt' };
                     break;
-                case 'eth_sendTransaction':
-                    state.sent.push(call.params[0]);
+                // The next ones as Gvbc and Ovbc answer them
+                case 'eth_getTransactionCount': {
+                    const [address, at] = call.params;
+                    assert.equal(address, POOL_ADDRESS);
+                    const { nonce = 0, height = 0 } = state.used ?? {};
+                    const next = state.sent.map((tx) => tx.nonce + 1);
+                    result = at === 'pending' ? Math.max(nonce, ...next) : 0;
+                    if (parseInt(at, 16) >= height) result = nonce;
+                    result = '0x' + result.toString(16);
+                    break;
+                }
+                case 'eth_estimateGas':
+                    result = '0x5208';
+                    break;
+                case 'eth_gasPrice':
+                    result = '0x3b9aca00';
+                    break;
+                case 'eth_signTransaction': {
+                    const [tx] = call.params;
+                    for (const field of ['nonce', 'gas', 'gasPrice'])
+                        assert.match(tx[field], /^0x[0-9a-f]+$/, field);
+                    const raw =
+                        '0x' + Buffer.from(JSON.stringify(tx)).toString('hex');
+                    result = { raw, tx: { ...tx, hash: hashOf(raw) } };
+                    break;
+                }
+                case 'eth_getTransactionByHash':
+                    result =
+                        state.sent.find((tx) => tx.hash === call.params[0]) ??
+                        null;
+                    break;
+                case 'eth_sendRawTransaction': {
+                    const [raw] = call.params;
+                    (state.asked ??= []).push(raw);
+                    const tx = JSON.parse(
+                        Buffer.from(raw.slice(2), 'hex').toString()
+                    );
+                    tx.nonce = parseInt(tx.nonce, 16);
+                    tx.hash = hashOf(raw);
+                    const lost =
+                        state.payout === 'not JSON' ||
+                        state.payout === 'broken off';
+                    if (state.payout === 'refused')
+                        error = { code: -32000, message: 'insufficient funds' };
+                    else if (state.sent.some((one) => one.hash === tx.hash))
+                        error = { code: -32000, message: 'already known' };
+                    else if (tx.nonce < (state.used?.nonce ?? 0))
+                        error = { code: -32000, message: 'nonce too low' };
+                    else if (!lost || !state.forgets) state.sent.push(tx);
+                    if (lost || state.payout === 'already known')
+                        state.down = state.stops;
                     if (state.payout === 'not JSON')
                         return void res.writeHead(503).end('<html>');
                     if (state.payout === 'broken off') {
@@ -109,13 +179,16 @@ function startMockGeth(state: ChainState): Promise<http.Server> {
                         );
                         return void setTimeout(() => req.socket.destroy(), 5);
                     }
-                    if (state.payout)
-                        error = { code: -32000, message: 'insufficient funds' };
-                    else result = '0x' + 'dd'.repeat(32);
+                    // it was asked twice on the way
+                    if (state.payout === 'already known')
+                        error = { code: -32000, message: 'already known' };
+                    if (!error) result = tx.hash;
                     break;
+                }
                 default:
                     error = { code: -32601, message: 'Method not found' };
             }
+            if (state.fails?.includes(call.method)) result = 'busy';
             if (result === 'busy')
                 error = { code: -32000, message: 'the node is busy' };
             if (result === 'busy' || result === 'missing') result = null;
@@ -174,44 +247,11 @@ async function makeProcessor(
     return processor;
 }
 
-/**
- * A way to Redis that breaks off once: at the first EXEC, or at the answer to
- * it, the first array (or error) that comes after it.
- */
-async function brokenWay(written: boolean) {
-    let breaks = true;
-    const sockets: net.Socket[] = [];
-    const way = net.createServer((near) => {
-        const far = net.connect(PORT, HOST);
-        const end = () => [near, far].forEach((one) => one.destroy());
-        let asked = '';
-        let kept: string | undefined;
-        sockets.push(near, far);
-        for (const one of [near, far]) one.on('error', end).on('close', end);
-        near.on('data', (data) => {
-            asked += data;
-            if (breaks && asked.includes('EXEC')) {
-                breaks = false;
-                if (!written) return end();
-                kept = '';
-            }
-            far.write(data);
-        });
-        far.on('data', (data) => {
-            if (kept === undefined) return near.write(data);
-            kept += data;
-            if (/(^|\n)[*-]/.test(kept)) end();
-        });
-    });
-    await new Promise<void>((resolve) => way.listen(0, '127.0.0.1', resolve));
-    cleanup.push(() => {
-        sockets.forEach((socket) => socket.destroy());
-        way.close();
-    });
-    return {
-        port: (way.address() as net.AddressInfo).port,
-        broke: () => !breaks
-    };
+/** A way to Redis that breaks off once, at that command. */
+async function aBrokenWay(command: string, written: boolean) {
+    const way = await brokenWay({ host: HOST, port: PORT }, command, written);
+    cleanup.push(way.close);
+    return way;
 }
 
 /** A pending entry the shareProcessor would have written for a found block. */
@@ -673,7 +713,7 @@ test('a credit that Redis refuses is in the log, and the rest is written', async
 for (const written of [false, true])
     test(`a block is credited once when Redis breaks off ${written ? 'after' : 'before'} it is settled`, async (t) => {
         if (!available) return t.skip('no redis');
-        const way = await brokenWay(written);
+        const way = await aBrokenWay('EXEC', written);
         const processor = await makeProcessor(
             blockAndUncle(),
             { minimumPayment: 1000 },
@@ -832,104 +872,240 @@ test('a failed unlock keeps every balance and sends nothing', async (t) => {
     );
 });
 
-async function twoPayouts(payout: ChainState['payout']) {
-    const state: ChainState = {
-        height: 200,
-        blocks: {},
-        uncles: {},
-        receipts: {},
-        sent: [],
-        unlockCalls: [],
-        unlockAccepts: true,
-        payout
+const RIG_A = `${WALLET_A}.rig1`;
+const RIG_B = `${WALLET_B}.rig1`;
+const quietChain = (): ChainState => ({
+    height: 200,
+    blocks: {},
+    uncles: {},
+    receipts: {},
+    sent: [],
+    unlockCalls: [],
+    unlockAccepts: true
+});
+
+async function payoutBooks() {
+    return {
+        balances: { ...(await redis.hGetAll(`${COIN}:balances`)) },
+        payouts: { ...(await redis.hGetAll(`${COIN}:payouts`)) },
+        total: await redis.hGet(`${COIN}:stats`, 'totalPaid'),
+        payments: (await redis.zRange(`${COIN}:payments`, 0, -1)).map(
+            (record: string) => JSON.parse(record).txid
+        ),
+        onItsWay: await redis.exists(`${COIN}:paymentSending`)
     };
-    const processor = await makeProcessor(state);
-    await redis.hSet(`${COIN}:balances`, `${WALLET_A}.rig1`, '1');
-    await redis.hSet(`${COIN}:balances`, `${WALLET_B}.rig1`, '2');
+}
+
+/** Payouts of 1 to A and 2 to B; what the node makes of the first run. */
+async function twoPayouts(
+    payout: ChainState['payout'],
+    more: Partial<ChainState> = {}
+) {
+    const state: ChainState = { ...quietChain(), payout, ...more };
+    const logs: string[] = [];
+    const log = (...args: any[]) => logs.push(args.join(' '));
+    const logger = { debug() {}, warning: log, error: log, special: log };
+    const start = () => makeProcessor(state, {}, undefined, { logger });
+    const processor = await start();
+    await redis.hSet(`${COIN}:balances`, RIG_A, '1');
+    await redis.hSet(`${COIN}:balances`, RIG_B, '2');
     await processor.runOnce();
-    assert.deepEqual(
-        { ...(await redis.hGetAll(`${COIN}:balances`)) },
-        { [`${WALLET_A}.rig1`]: '1', [`${WALLET_B}.rig1`]: '2' }
-    );
-    assert.equal(await redis.exists(`${COIN}:payouts`), 0);
+    const { balances, payments } = await payoutBooks();
+    assert.deepEqual(balances, { [RIG_A]: '1', [RIG_B]: '2' });
+    assert.deepEqual(payments, []);
     state.payout = undefined; // the node is well again
-    await processor.runOnce();
-    return state.sent;
+    state.down = false;
+    return { state, processor, start, logs };
+}
+/** Each was sent once, and is in the books once. */
+async function bothPaid(state: ChainState) {
+    assert.deepEqual(
+        state.sent.map(({ to, value }) => [to, BigInt(value)]),
+        [
+            [WALLET_A, 10n ** 18n],
+            [WALLET_B, 2n * 10n ** 18n]
+        ]
+    );
+    assert.deepEqual(await payoutBooks(), {
+        balances: { [RIG_A]: '0', [RIG_B]: '0' },
+        payouts: { [RIG_A]: '1', [RIG_B]: '2' },
+        total: '3',
+        payments: state.sent.map(({ hash }) => hash),
+        onItsWay: 0
+    });
 }
 
 test('a payout that the node refuses holds up no other one, and is tried again', async (t) => {
     if (!available) return t.skip('no redis');
-    const sent = await twoPayouts('refused');
-    assert.equal(sent.length, 4);
-    assert.equal(await redis.zCard(`${COIN}:payments`), 2);
+    const { state, processor } = await twoPayouts('refused');
+    assert.equal(state.asked!.length, 2);
+    await processor.runOnce();
+    await bothPaid(state);
+    assert.deepEqual(
+        state.sent.map(({ nonce }) => nonce),
+        [0, 1]
+    );
 });
-for (const payout of ['broken off', 'not JSON'] as const) {
-    test(`a payout whose answer is ${payout} may have been sent: no more payouts`, async (t) => {
+
+for (const payout of ['broken off', 'not JSON', 'already known'] as const)
+    for (const forgets of payout === 'already known' ? [false] : [false, true])
+        for (const next of ['the next run', 'a new process'])
+            test(`a payout whose answer is ${payout}, and that the node has ${forgets ? 'not ' : ''}got: ${next} goes on with it`, async (t) => {
+                if (!available) return t.skip('no redis');
+                const { state, processor, start } = await twoPayouts(payout, {
+                    forgets,
+                    stops: true
+                });
+                assert.equal(state.asked!.length, 1, 'the others wait');
+                assert.equal((await payoutBooks()).onItsWay, 1);
+                await (
+                    next === 'a new process' ? await start() : processor
+                ).runOnce();
+                await bothPaid(state);
+                // and it was the same transaction
+                const [first, again] = state.asked!;
+                assert.equal(first === again, forgets);
+            });
+
+for (const payout of ['already known', 'broken off'] as const)
+    test(`a payout whose answer is ${payout}, and that the node then has: it is in the books at once`, async (t) => {
         if (!available) return t.skip('no redis');
-        const sent = await twoPayouts(payout);
-        assert.equal(sent.length, 1);
-        assert.equal(await redis.zCard(`${COIN}:payments`), 0);
+        const state: ChainState = { ...quietChain(), payout };
+        const processor = await makeProcessor(state);
+        await redis.hSet(`${COIN}:balances`, RIG_A, '1');
+        await redis.hSet(`${COIN}:balances`, RIG_B, '2');
+        for (let i = 0; i < 2; i++) {
+            await processor.runOnce();
+            await bothPaid(state);
+        }
     });
-}
+
+test('a payout whose nonce another transaction took is made again, but not before that is 100 blocks deep', async (t) => {
+    if (!available) return t.skip('no redis');
+    const { state, processor, logs } = await twoPayouts('broken off', {
+        forgets: true
+    });
+    state.used = { nonce: 1, height: 201 };
+    for (const height of [201, 300]) {
+        state.height = height;
+        await processor.runOnce();
+        assert.deepEqual(
+            [state.sent.length, (await payoutBooks()).onItsWay],
+            [0, 1]
+        );
+    }
+    // deep enough, but the node has started again, and not that state any more
+    state.height = 301;
+    state.fails = ['eth_getTransactionCount'];
+    await processor.runOnce();
+    assert.equal((await payoutBooks()).onItsWay, 1);
+    const waits = logs.filter((line) => line.includes('yet (nonce too low'));
+    assert.equal(waits.length, 3);
+    assert.match(waits[2], /the node is busy/);
+
+    state.fails = [];
+    await processor.runOnce();
+    await bothPaid(state);
+    assert.deepEqual(
+        state.sent.map(({ nonce }) => nonce),
+        [1, 2]
+    );
+});
+
+test('a payout that is in the chain for long is not made again because the node fails when it is asked for it', async (t) => {
+    if (!available) return t.skip('no redis');
+    const { state, processor } = await twoPayouts('broken off', {
+        stops: true
+    });
+    state.height = 1000;
+    state.used = { nonce: 1, height: 201 };
+    for (const method of [
+        'eth_getTransactionByHash',
+        'eth_blockNumber',
+        'eth_getTransactionCount'
+    ]) {
+        state.fails = [method];
+        await processor.runOnce().catch(() => {});
+        assert.equal(state.sent.length, 1, method);
+    }
+    state.fails = [];
+    await processor.runOnce();
+    await bothPaid(state);
+});
+
+test('a nonce that another transaction takes during the run stops only that payout', async (t) => {
+    if (!available) return t.skip('no redis');
+    const state = quietChain();
+    const processor = await makeProcessor(state);
+    await redis.hSet(`${COIN}:balances`, RIG_A, '1');
+    await redis.hSet(`${COIN}:balances`, RIG_B, '2');
+    state.meanwhile = async (method) => {
+        if (method === 'eth_signTransaction')
+            state.used ??= { nonce: 1, height: 200 };
+    };
+    await processor.runOnce();
+    assert.deepEqual(
+        state.sent.map(({ to, nonce }) => [to, nonce]),
+        [[WALLET_B, 1]]
+    );
+    const { balances, onItsWay } = await payoutBooks();
+    assert.deepEqual(balances, { [RIG_A]: '1', [RIG_B]: '0' });
+    assert.equal(onItsWay, 0);
+});
+
+for (const its of ['is on its way', 'is in the books already'])
+    test(`nothing is sent when the payout of another process for this coin ${its}`, async (t) => {
+        if (!available) return t.skip('no redis');
+        const state = quietChain();
+        const key = `${COIN}:paymentSending`;
+        const value = '{"txid":"its payout"}';
+        const processor = await makeProcessor(state);
+        state.meanwhile = async (method) => {
+            // this run has read the balances by now
+            if (method !== 'eth_signTransaction') return;
+            if (its === 'is on its way') await redis.set(key, value);
+            else await redis.zAdd(`${COIN}:payments`, { score: 1, value });
+        };
+        await redis.hSet(`${COIN}:balances`, RIG_A, '1');
+        await assert.rejects(processor.runOnce(), /another process pays/);
+        assert.equal(state.asked, undefined);
+        assert.equal(
+            await redis.get(key),
+            its === 'is on its way' ? value : null
+        );
+    });
+
+test('the payout of another process stays when the node refuses ours', async (t) => {
+    if (!available) return t.skip('no redis');
+    const state: ChainState = { ...quietChain(), payout: 'refused' };
+    const key = `${COIN}:paymentSending`;
+    const processor = await makeProcessor(state);
+    state.meanwhile = async (method) => {
+        // it has settled ours, and goes on
+        if (method === 'eth_sendRawTransaction')
+            await redis.set(key, 'its payout');
+    };
+    await redis.hSet(`${COIN}:balances`, RIG_A, '1');
+    await processor.runOnce();
+    assert.equal(state.asked!.length, 1);
+    assert.equal(await redis.get(key), 'its payout');
+});
 
 for (const written of [false, true])
-    test(`a payout is not made again when Redis breaks off ${written ? 'after' : 'before'} its books are written`, async (t) => {
+    test(`Redis breaks off ${written ? 'after' : 'before'} the books of a payout are written: they are written once`, async (t) => {
         if (!available) return t.skip('no redis');
-        const way = await brokenWay(written);
-        const state: ChainState = {
-            height: 200,
-            blocks: {},
-            uncles: {},
-            receipts: {},
-            sent: [],
-            unlockCalls: [],
-            unlockAccepts: true
-        };
-        const errors: string[] = [];
+        const way = await aBrokenWay('ZADD', written);
+        const state = quietChain();
         const processor = await makeProcessor(state, {}, undefined, {
-            redisPort: way.port,
-            logger: {
-                ...silentLogger,
-                error: (...args: any[]) => errors.push(args.join(' '))
-            }
+            redisPort: way.port
         });
-        const rigs = [`${WALLET_A}.rig1`, `${WALLET_A}.rig2`];
-        for (const rig of rigs) await redis.hSet(`${COIN}:balances`, rig, '1');
-
-        await processor.runOnce();
+        await redis.hSet(`${COIN}:balances`, RIG_A, '1');
+        await redis.hSet(`${COIN}:balances`, RIG_B, '2');
+        for (let i = 0; i < 2; i++) {
+            await processor.runOnce();
+            await bothPaid(state);
+        }
         assert.equal(way.broke(), true);
-        await redis.hIncrByFloat(`${COIN}:balances`, rigs[0], 1);
-        await processor.runOnce();
-        assert.equal(state.sent.length, 1);
-        assert.ok(
-            errors.some(
-                (line) =>
-                    line.includes('0xdddd') && line.includes('No more payouts')
-            ),
-            errors.join('\n')
-        );
-        // all of the books or nothing
-        assert.deepEqual(
-            {
-                balances: { ...(await redis.hGetAll(`${COIN}:balances`)) },
-                payouts: { ...(await redis.hGetAll(`${COIN}:payouts`)) },
-                total: await redis.hGet(`${COIN}:stats`, 'totalPaid'),
-                payments: await redis.zCard(`${COIN}:payments`)
-            },
-            written
-                ? {
-                      balances: { [rigs[0]]: '1', [rigs[1]]: '0' },
-                      payouts: { [rigs[0]]: '1', [rigs[1]]: '1' },
-                      total: '2',
-                      payments: 1
-                  }
-                : {
-                      balances: { [rigs[0]]: '2', [rigs[1]]: '1' },
-                      payouts: {},
-                      total: null,
-                      payments: 0
-                  }
-        );
     });
 
 test('the reward schedule steps down by height, per the chain consensus', () => {

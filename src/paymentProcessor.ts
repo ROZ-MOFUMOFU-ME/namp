@@ -1,10 +1,17 @@
-import fs from 'fs';
 import {
     createRedisClient,
+    DECIMAL,
     describeRedis,
     execCommands,
     recentConfirmedCommands
 } from './redisUtil.ts';
+import {
+    bookSending,
+    dropSending,
+    readSending,
+    startSending,
+    type Sending
+} from './paymentSending.ts';
 import {
     dppsRateScalar,
     emaNext,
@@ -458,7 +465,8 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
     let coinPrecision: any;
 
     let paymentInterval: any;
-    let disablePeymentProcessing = false;
+    const paymentDaemon =
+        processingConfig.daemon.host + ':' + processingConfig.daemon.port;
 
     // Bitcoin Core 0.17+ moved the wallet fields (ismine, etc.) off
     // `validateaddress` onto the new `getaddressinfo` RPC. Rather than trust a
@@ -1924,11 +1932,143 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
         return daemonHeight - round.height >= 100;
     }
 
+    const ask = (method: string, params: any[]): Promise<any> =>
+        new Promise((resolve, reject) =>
+            daemon.cmd(
+                method,
+                params,
+                ({ error, response }: any) =>
+                    error
+                        ? reject(
+                              new Error(
+                                  method +
+                                      ': ' +
+                                      (error.message || JSON.stringify(error))
+                              )
+                          )
+                        : resolve(response),
+                true
+            )
+        );
+
+    // The payment on its way, if the wallet has sent it: its txid. It is known by
+    // what it pays to whom, and the books do not have it: payments before it may
+    // have paid the same.
+    async function findSent({ height, payment }: Sending) {
+        const { transactions } = await ask('listsinceblock', [
+            await ask('getblockhash', [Math.max(height - 100, 0)])
+        ]);
+        const sent: Record<string, string[]> = {};
+        let since = Infinity;
+        for (const entry of transactions)
+            if (
+                entry.category === 'send' &&
+                entry.confirmations >= 0 &&
+                !entry.abandoned
+            ) {
+                (sent[entry.txid] ??= []).push(
+                    entry.address + ' ' + coinsRound(-entry.amount)
+                );
+                since = Math.min(since, entry.time);
+            }
+        const booked = await redisClient.zRangeByScore(
+            coin + ':payments',
+            (since - 86400) * 1000, // a day for clocks that differ
+            '+inf'
+        );
+        const unknown = Object.keys(sent).filter(
+            (txid) => !booked.some((record) => record.includes(txid))
+        );
+        if (!unknown.length) return undefined;
+
+        const asked: string[] = [];
+        for (const miner in payment.amounts) {
+            // the daemon may write the address in another way than the miner
+            const { address = miner } = await ask('validateaddress', [miner]);
+            asked.push(address + ' ' + payment.amounts[miner]);
+        }
+        const all = asked.sort().join();
+        const it = unknown.find((txid) => sent[txid].sort().join() === all);
+        // The wallet does not show what it takes for its own change, also when
+        // a miner is paid there
+        const part = unknown.find((txid) =>
+            sent[txid].some((output) => asked.includes(output))
+        );
+        if (!it && part)
+            throw new Error(
+                `${part} is not in the books, and pays a part of it, or more ` +
+                    '(docs/guide.md, "When the answer to a payment is lost")'
+            );
+        return it;
+    }
+
+    // The last payment, when the books do not have it yet: the answer to sendmany
+    // was lost, or the process ended before they were written. True when that is
+    // settled, and payments can go on.
+    async function settleLastPayment() {
+        const sending = await readSending(redisClient, coin);
+        if (!sending) return true;
+        const { payment } = sending;
+        // it has its txid when an operator has found it (docs/guide.md)
+        if (!payment.txid) {
+            if (sending.daemon !== paymentDaemon) {
+                logger.error(
+                    logSystem,
+                    logComponent,
+                    `Only the wallet of ${sending.daemon} knows whether the last payment was sent: ` +
+                        'no payments until that is the payment daemon again (docs/guide.md, ' +
+                        '"When the answer to a payment is lost")'
+                );
+                return false;
+            }
+            // first, so that it is not ahead of the wallet
+            const daemonHeight = await ask('getblockcount', []);
+            const txid = await findSent(sending);
+            if (!txid && !isFinal(sending, daemonHeight)) {
+                logger.warning(
+                    logSystem,
+                    logComponent,
+                    'Nobody knows yet whether the last payment was sent, and the wallet does not have it: ' +
+                        `no payments until block ${sending.height + 100}, the daemon is at ${daemonHeight}`
+                );
+                return false;
+            }
+            if (!txid) {
+                await dropSending(redisClient, coin, sending);
+                logger.warning(
+                    logSystem,
+                    logComponent,
+                    'The last payment was not sent: the wallet does not have it 100 blocks later. It is made again'
+                );
+                return true;
+            }
+            payment.txid = txid;
+        }
+        await book(sending);
+        logger.special(
+            logSystem,
+            logComponent,
+            'The last payment was sent, and is in the books now; txid: ' +
+                payment.txid
+        );
+        return true;
+    }
+
+    const book = (sending: Sending) =>
+        bookSending(redisClient, coin, sending, (message) =>
+            logger.error(logSystem, logComponent, message)
+        );
+
     /* Deal with numbers in smallest possible units (satoshis) as much as possible. This greatly helps with accuracy
        when rounding and whatnot. When we are storing numbers for only humans to see, store in whole coin units. */
 
     const processPayments = function () {
         const startPaymentProcess = Date.now();
+
+        // how far the daemon has come, as it says in this run
+        let daemonHeight: any;
+        // how many payments the books had when this run read them
+        let paymentsBefore: any;
 
         let timeSpentRPC = 0;
         let timeSpentRedis = 0;
@@ -2006,8 +2146,217 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
             );
         };
 
+        // The Redis commands for what a run has found out, and for the payments
+        // that it makes.
+        const booksOf = function (workers: any, rounds: any) {
+            let totalPaid: any = parseFloat(0 as any);
+
+            const immatureUpdateCommands: any = [];
+            const balanceUpdateCommands: any = [];
+            const workerPayoutsCommand: any = [];
+
+            // update worker paid/balance stats
+            for (const w in workers) {
+                const worker = workers[w];
+                // update balances
+                if ((worker.balanceChange || 0) !== 0) {
+                    balanceUpdateCommands.push([
+                        'hincrbyfloat',
+                        coin + ':balances',
+                        w,
+                        satoshisToCoins(worker.balanceChange)
+                    ]);
+                }
+                // update payouts (a debt takes off what was booked
+                // by hand for the payment that made it)
+                if ((worker.sent || 0) !== 0) {
+                    workerPayoutsCommand.push([
+                        'hincrbyfloat',
+                        coin + ':payouts',
+                        w,
+                        coinsRound(worker.sent)
+                    ]);
+                    totalPaid = coinsRound(totalPaid + worker.sent);
+                }
+                // update immature balances
+                if ((worker.immature || 0) > 0) {
+                    immatureUpdateCommands.push([
+                        'hset',
+                        coin + ':immature',
+                        w,
+                        worker.immature
+                    ]);
+                } else {
+                    immatureUpdateCommands.push([
+                        'hset',
+                        coin + ':immature',
+                        w,
+                        0
+                    ]);
+                }
+            }
+
+            const movePendingCommands: any = [];
+            const confirmedBlocks: string[] = [];
+            const roundsToDelete: any = [];
+            const orphanMergeCommands: any = [];
+
+            const confirmsUpdate: any = [];
+            const confirmsToDelete: any = [];
+
+            const moveSharesToCurrent = function (r: any) {
+                const workerShares = r.workerShares;
+                if (workerShares != null) {
+                    logger.warning(
+                        logSystem,
+                        logComponent,
+                        'Moving shares from orphaned block ' +
+                            r.height +
+                            ' to current round.'
+                    );
+                    Object.keys(workerShares).forEach(function (worker) {
+                        orphanMergeCommands.push([
+                            'hincrbyfloat',
+                            coin + ':shares:roundCurrent',
+                            worker,
+                            workerShares[worker]
+                        ]);
+                    });
+                }
+            };
+
+            rounds.forEach(function (r: any) {
+                switch (r.category) {
+                    case 'kicked':
+                    case 'orphan':
+                        confirmsToDelete.push([
+                            'hdel',
+                            coin + ':blocksPendingConfirms',
+                            r.blockHash
+                        ]);
+                        movePendingCommands.push([
+                            'smove',
+                            coin + ':blocksPending',
+                            coin + ':blocksKicked',
+                            r.serialized
+                        ]);
+                        if (r.canDeleteShares) {
+                            moveSharesToCurrent(r);
+                            roundsToDelete.push(
+                                coin + ':shares:round' + r.height
+                            );
+                            roundsToDelete.push(
+                                coin + ':shares:times' + r.height
+                            );
+                            if (pplnsWindowActive)
+                                roundsToDelete.push(
+                                    coin + ':shares:pplnsRound' + r.height
+                                );
+                        }
+                        return;
+                    case 'immature':
+                        confirmsUpdate.push([
+                            'hset',
+                            coin + ':blocksPendingConfirms',
+                            r.blockHash,
+                            r.confirmations || 0
+                        ]);
+                        return;
+                    case 'generate':
+                        confirmsToDelete.push([
+                            'hdel',
+                            coin + ':blocksPendingConfirms',
+                            r.blockHash
+                        ]);
+                        movePendingCommands.push([
+                            'smove',
+                            coin + ':blocksPending',
+                            coin + ':blocksConfirmed',
+                            r.serialized
+                        ]);
+                        confirmedBlocks.push(r.serialized);
+                        roundsToDelete.push(coin + ':shares:round' + r.height);
+                        roundsToDelete.push(coin + ':shares:times' + r.height);
+                        if (pplnsWindowActive)
+                            roundsToDelete.push(
+                                coin + ':shares:pplnsRound' + r.height
+                            );
+                        return;
+                }
+            });
+
+            movePendingCommands.push(
+                ...recentConfirmedCommands(coin, confirmedBlocks)
+            );
+
+            let finalRedisCommands: any = [];
+
+            if (movePendingCommands.length > 0)
+                finalRedisCommands =
+                    finalRedisCommands.concat(movePendingCommands);
+
+            if (orphanMergeCommands.length > 0)
+                finalRedisCommands =
+                    finalRedisCommands.concat(orphanMergeCommands);
+
+            if (immatureUpdateCommands.length > 0)
+                finalRedisCommands = finalRedisCommands.concat(
+                    immatureUpdateCommands
+                );
+
+            if (balanceUpdateCommands.length > 0)
+                finalRedisCommands = finalRedisCommands.concat(
+                    balanceUpdateCommands
+                );
+
+            if (workerPayoutsCommand.length > 0)
+                finalRedisCommands =
+                    finalRedisCommands.concat(workerPayoutsCommand);
+
+            if (roundsToDelete.length > 0)
+                finalRedisCommands.push(['del'].concat(roundsToDelete));
+
+            if (confirmsUpdate.length > 0)
+                finalRedisCommands = finalRedisCommands.concat(confirmsUpdate);
+
+            if (confirmsToDelete.length > 0)
+                finalRedisCommands =
+                    finalRedisCommands.concat(confirmsToDelete);
+
+            if (totalPaid !== 0)
+                finalRedisCommands.push([
+                    'hincrbyfloat',
+                    coin + ':stats',
+                    'totalPaid',
+                    totalPaid
+                ]);
+
+            return finalRedisCommands;
+        };
+
         async.waterfall(
             [
+                /*
+                Step 0 - find out what became of the last payment, when the books
+                         do not have it yet
+            */
+                function (callback: any) {
+                    settleLastPayment().then(
+                        function (settled) {
+                            callback(settled ? null : true);
+                        },
+                        function (error: any) {
+                            logger.error(
+                                logSystem,
+                                logComponent,
+                                'Could not find out what became of the last payment, nothing is done in this run: ' +
+                                    error.message
+                            );
+                            callback(true);
+                        }
+                    );
+                },
+
                 /*
                 Step 1 - build workers and rounds objects from redis
                          * removes duplicate block submissions from redis
@@ -2018,13 +2367,31 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                         .multi()
                         .hGetAll(coin + ':balances')
                         .sMembers(coin + ':blocksPending')
+                        .zCard(coin + ':payments')
                         .exec()
                         .then(
                             function (results: any) {
                                 endRedisTimer();
+                                paymentsBefore = results[2];
                                 // build workers object from :balances
                                 const workers: any = {};
                                 for (const w in results[0]) {
+                                    // Redis could not take a payment off it
+                                    if (!DECIMAL.test(results[0][w])) {
+                                        logger.error(
+                                            logSystem,
+                                            logComponent,
+                                            'The balance of ' +
+                                                w +
+                                                ' in ' +
+                                                coin +
+                                                ':balances is no number (' +
+                                                results[0][w] +
+                                                '): no payments until it is put right'
+                                        );
+                                        callback(true);
+                                        return;
+                                    }
                                     workers[w] = {
                                         balance: coinsToSatoshies(
                                             parseFloat(results[0][w])
@@ -2322,7 +2689,16 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                                 callback(true);
                                 return;
                             }
-                            const daemonHeight = txDetails.shift().result;
+                            daemonHeight = txDetails.shift().result;
+                            if (!Number.isInteger(daemonHeight)) {
+                                logger.error(
+                                    logSystem,
+                                    logComponent,
+                                    'The daemon does not say how far it is: nothing is done in this run'
+                                );
+                                callback(true);
+                                return;
+                            }
                             const chain = txDetails.splice(
                                 rounds.length,
                                 rounds.length
@@ -3397,7 +3773,7 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
 
                         // if no payouts...continue to next set of callbacks
                         if (Object.keys(addressAmounts).length === 0) {
-                            callback(null, workers, rounds, []);
+                            callback(null, booksOf(workers, rounds));
                             return;
                         }
 
@@ -3407,81 +3783,80 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                             addressAmounts[a] = coinsRound(addressAmounts[a]);
                         }
 
-                        // POINT OF NO RETURN! GOOD LUCK!
-                        // WE ARE SENDING PAYMENT CMD TO DAEMON
-
-                        // perform the sendmany operation .. addressAccount
                         const rpccallTracking =
                             'sendmany "" ' + JSON.stringify(addressAmounts);
-                        //console.log(rpccallTracking);
+                        const sending: Sending = {
+                            daemon: paymentDaemon,
+                            height: daemonHeight,
+                            payment: {
+                                time: Date.now(),
+                                txid: '',
+                                shares: totalShares,
+                                paid: satoshisToCoins(totalSent),
+                                miners: Object.keys(addressAmounts).length,
+                                blocks: rounds
+                                    .filter(function (r: any) {
+                                        return r.category == 'generate';
+                                    })
+                                    .map(function (r: any) {
+                                        return parseInt(r.height);
+                                    }),
+                                amounts: addressAmounts,
+                                balances: balanceAmounts,
+                                work: shareAmounts
+                            },
+                            books: booksOf(workers, rounds)
+                        };
 
-                        daemon.cmd(
-                            'sendmany',
-                            ['', addressAmounts, minConfPayout],
-                            function (result: any) {
-                                if (mayBeDone(result.error)) {
-                                    clearTimeout(paymentInterval);
-                                    disablePeymentProcessing = true;
-                                    logger.warning(
-                                        logSystem,
-                                        logComponent,
-                                        rpccallTracking
-                                    );
-                                    logger.error(
-                                        logSystem,
-                                        logComponent,
-                                        'The answer to sendmany is lost (' +
-                                            (result.error.message ||
-                                                JSON.stringify(result.error)) +
-                                            '), and the payments may have been sent. ' +
-                                            'Disabling payment processing to prevent double payouts: ' +
-                                            'look into the wallet before the pool is started again.'
-                                    );
-                                    callback(true);
-                                    return;
-                                }
-                                // check for failed payments, there are many reasons
-                                if (result.error && result.error.code === -6) {
-                                    // check if it is because we don't have enough funds
+                        // nothing was sent
+                        const refused = function (error: any) {
+                            if (
+                                error.code === -6 &&
+                                error.message &&
+                                error.message.includes('insufficient funds') &&
+                                tries < 5 // only try up to XX times (Max, 0.5%)
+                            ) {
+                                // we thought we had enough funds to send payments, but apparently not...
+                                // try decreasing payments by a small percent to cover unexpected tx fees?
+                                const higherPercent = withholdPercent + 0.001; // 0.1%
+                                logger.warning(
+                                    logSystem,
+                                    logComponent,
+                                    'Insufficient funds (??) for payments (' +
+                                        satoshisToCoins(totalSent) +
+                                        '), decreasing rewards by ' +
+                                        (higherPercent * 100).toFixed(1) +
+                                        '% and retrying'
+                                );
+                                trySend(higherPercent);
+                                return;
+                            }
+                            logger.warning(
+                                logSystem,
+                                logComponent,
+                                rpccallTracking
+                            );
+                            logger.error(
+                                logSystem,
+                                logComponent,
+                                'Error sending payments ' +
+                                    JSON.stringify(error)
+                            );
+                            // payment failed, prevent updates to redis
+                            callback(true);
+                        };
+
+                        // POINT OF NO RETURN! GOOD LUCK!
+                        // WE ARE SENDING PAYMENT CMD TO DAEMON
+                        const send = function () {
+                            daemon.cmd(
+                                'sendmany',
+                                ['', addressAmounts, minConfPayout],
+                                function ({ error, response, data }: any) {
                                     if (
-                                        result.error.message &&
-                                        result.error.message.includes(
-                                            'insufficient funds'
-                                        )
+                                        mayBeDone(error) ||
+                                        (!error && !response)
                                     ) {
-                                        // only try up to XX times (Max, 0.5%)
-                                        if (tries < 5) {
-                                            // we thought we had enough funds to send payments, but apparently not...
-                                            // try decreasing payments by a small percent to cover unexpected tx fees?
-                                            const higherPercent =
-                                                withholdPercent + 0.001; // 0.1%
-                                            logger.warning(
-                                                logSystem,
-                                                logComponent,
-                                                'Insufficient funds (??) for payments (' +
-                                                    satoshisToCoins(totalSent) +
-                                                    '), decreasing rewards by ' +
-                                                    (
-                                                        higherPercent * 100
-                                                    ).toFixed(1) +
-                                                    '% and retrying'
-                                            );
-                                            trySend(higherPercent);
-                                        } else {
-                                            logger.warning(
-                                                logSystem,
-                                                logComponent,
-                                                rpccallTracking
-                                            );
-                                            logger.error(
-                                                logSystem,
-                                                logComponent,
-                                                'Error sending payments, decreased rewards by too much!!!'
-                                            );
-                                            callback(true);
-                                        }
-                                    } else {
-                                        // there was some fatal payment error?
                                         logger.warning(
                                             logSystem,
                                             logComponent,
@@ -3490,149 +3865,81 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                                         logger.error(
                                             logSystem,
                                             logComponent,
-                                            'Error sending payments ' +
-                                                JSON.stringify(result.error)
+                                            'The answer to sendmany is lost (' +
+                                                (error?.message ||
+                                                    JSON.stringify(
+                                                        error ?? data
+                                                    )) +
+                                                '), and the payments may have been sent. ' +
+                                                'The next run looks into the wallet'
                                         );
-                                        // payment failed, prevent updates to redis
-                                        callback(true);
-                                    }
-                                    return;
-                                } else if (
-                                    result.error &&
-                                    result.error.code === -5
-                                ) {
-                                    // invalid address specified in addressAmounts array
-                                    logger.warning(
-                                        logSystem,
-                                        logComponent,
-                                        rpccallTracking
-                                    );
-                                    logger.error(
-                                        logSystem,
-                                        logComponent,
-                                        'Error sending payments ' +
-                                            JSON.stringify(result.error)
-                                    );
-                                    // payment failed, prevent updates to redis
-                                    callback(true);
-                                    return;
-                                } else if (
-                                    result.error &&
-                                    result.error.message != null
-                                ) {
-                                    // invalid amount, others?
-                                    logger.warning(
-                                        logSystem,
-                                        logComponent,
-                                        rpccallTracking
-                                    );
-                                    logger.error(
-                                        logSystem,
-                                        logComponent,
-                                        'Error sending payments ' +
-                                            JSON.stringify(result.error)
-                                    );
-                                    // payment failed, prevent updates to redis
-                                    callback(true);
-                                    return;
-                                } else if (result.error) {
-                                    // unknown error
-                                    logger.error(
-                                        logSystem,
-                                        logComponent,
-                                        'Error sending payments ' +
-                                            JSON.stringify(result.error)
-                                    );
-                                    // payment failed, prevent updates to redis
-                                    callback(true);
-                                    return;
-                                } else {
-                                    // make sure sendmany gives us back a txid
-                                    let txid = null;
-                                    if (result.response) {
-                                        txid = result.response;
-                                    }
-                                    if (txid != null) {
-                                        // it worked, congrats on your pools payout ;)
-                                        logger.special(
-                                            logSystem,
-                                            logComponent,
-                                            'Sent ' +
-                                                satoshisToCoins(totalSent) +
-                                                ' to ' +
-                                                Object.keys(addressAmounts)
-                                                    .length +
-                                                ' miners; txid: ' +
-                                                txid
-                                        );
-
-                                        if (withholdPercent > 0) {
-                                            logger.warning(
-                                                logSystem,
-                                                logComponent,
-                                                'Had to withhold ' +
-                                                    withholdPercent * 100 +
-                                                    '% of reward from miners to cover transaction fees. ' +
-                                                    'Fund pool wallet with coins to prevent this from happening'
-                                            );
-                                        }
-
-                                        // save payments data to redis
-                                        const paymentBlocks = rounds
-                                            .filter(function (r: any) {
-                                                return r.category == 'generate';
-                                            })
-                                            .map(function (r: any) {
-                                                return parseInt(r.height);
-                                            });
-
-                                        const paymentsUpdate: any = [];
-                                        const paymentsData = {
-                                            time: Date.now(),
-                                            txid: txid,
-                                            shares: totalShares,
-                                            paid: satoshisToCoins(totalSent),
-                                            miners: Object.keys(addressAmounts)
-                                                .length,
-                                            blocks: paymentBlocks,
-                                            amounts: addressAmounts,
-                                            balances: balanceAmounts,
-                                            work: shareAmounts
-                                        };
-                                        paymentsUpdate.push([
-                                            'zadd',
-                                            logComponent + ':payments',
-                                            Date.now(),
-                                            JSON.stringify(paymentsData)
-                                        ]);
-
-                                        callback(
-                                            null,
-                                            workers,
-                                            rounds,
-                                            paymentsUpdate
-                                        );
-                                    } else {
-                                        //clearInterval(paymentInterval);
-                                        clearTimeout(paymentInterval);
-                                        disablePeymentProcessing = true;
-
-                                        logger.error(
-                                            logSystem,
-                                            logComponent,
-                                            'Error RPC sendmany did not return txid ' +
-                                                JSON.stringify(result) +
-                                                'Disabling payment processing to prevent possible double-payouts.'
-                                        );
-
                                         callback(true);
                                         return;
                                     }
-                                }
-                            },
-                            true,
-                            true
-                        );
+                                    bookOrDrop(error, response).then(function (
+                                        paid
+                                    ) {
+                                        if (paid) callback(null, []);
+                                        else refused(error);
+                                    }, notPaid);
+                                },
+                                true,
+                                true
+                            );
+                        };
+                        const bookOrDrop = async function (
+                            error: any,
+                            txid: string | undefined
+                        ) {
+                            // an old daemon also says no ("Transaction commit
+                            // failed") when its wallet has taken the payment
+                            if (Number.isInteger(error?.code))
+                                txid = await findSent(sending);
+                            if (!txid) {
+                                await dropSending(redisClient, coin, sending);
+                                return false;
+                            }
+                            // it worked, congrats on your pools payout ;)
+                            logger.special(
+                                logSystem,
+                                logComponent,
+                                'Sent ' +
+                                    satoshisToCoins(totalSent) +
+                                    ' to ' +
+                                    Object.keys(addressAmounts).length +
+                                    ' miners; txid: ' +
+                                    txid
+                            );
+                            if (withholdPercent > 0) {
+                                logger.warning(
+                                    logSystem,
+                                    logComponent,
+                                    'Had to withhold ' +
+                                        withholdPercent * 100 +
+                                        '% of reward from miners to cover transaction fees. ' +
+                                        'Fund pool wallet with coins to prevent this from happening'
+                                );
+                            }
+                            sending.payment.txid = txid;
+                            startRedisTimer();
+                            await book(sending);
+                            endRedisTimer();
+                            return true;
+                        };
+                        const notPaid = function (error: any) {
+                            logger.error(
+                                logSystem,
+                                logComponent,
+                                'No payments in this run: ' + error.message
+                            );
+                            callback(true);
+                        };
+                        startSending(
+                            redisClient,
+                            coin,
+                            sending,
+                            paymentsBefore
+                        ).then(send, notPaid);
                     };
 
                     // attempt to send any owed payments
@@ -3642,243 +3949,35 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                 /*
                 Step 5 - Final redis commands
             */
-                function (
-                    workers: any,
-                    rounds: any,
-                    paymentsUpdate: any,
-                    callback: any
-                ) {
-                    let totalPaid: any = parseFloat(0 as any);
-
-                    const immatureUpdateCommands: any = [];
-                    const balanceUpdateCommands: any = [];
-                    const workerPayoutsCommand: any = [];
-
-                    // update worker paid/balance stats
-                    for (const w in workers) {
-                        const worker = workers[w];
-                        // update balances
-                        if ((worker.balanceChange || 0) !== 0) {
-                            balanceUpdateCommands.push([
-                                'hincrbyfloat',
-                                coin + ':balances',
-                                w,
-                                satoshisToCoins(worker.balanceChange)
-                            ]);
-                        }
-                        // update payouts (a debt takes off what was booked
-                        // by hand for the payment that made it)
-                        if ((worker.sent || 0) !== 0) {
-                            workerPayoutsCommand.push([
-                                'hincrbyfloat',
-                                coin + ':payouts',
-                                w,
-                                coinsRound(worker.sent)
-                            ]);
-                            totalPaid = coinsRound(totalPaid + worker.sent);
-                        }
-                        // update immature balances
-                        if ((worker.immature || 0) > 0) {
-                            immatureUpdateCommands.push([
-                                'hset',
-                                coin + ':immature',
-                                w,
-                                worker.immature
-                            ]);
-                        } else {
-                            immatureUpdateCommands.push([
-                                'hset',
-                                coin + ':immature',
-                                w,
-                                0
-                            ]);
-                        }
-                    }
-
-                    const movePendingCommands: any = [];
-                    const confirmedBlocks: string[] = [];
-                    const roundsToDelete: any = [];
-                    const orphanMergeCommands: any = [];
-
-                    const confirmsUpdate: any = [];
-                    const confirmsToDelete: any = [];
-
-                    const moveSharesToCurrent = function (r: any) {
-                        const workerShares = r.workerShares;
-                        if (workerShares != null) {
-                            logger.warning(
-                                logSystem,
-                                logComponent,
-                                'Moving shares from orphaned block ' +
-                                    r.height +
-                                    ' to current round.'
-                            );
-                            Object.keys(workerShares).forEach(
-                                function (worker) {
-                                    orphanMergeCommands.push([
-                                        'hincrbyfloat',
-                                        coin + ':shares:roundCurrent',
-                                        worker,
-                                        workerShares[worker]
-                                    ]);
-                                }
-                            );
-                        }
-                    };
-
-                    rounds.forEach(function (r: any) {
-                        switch (r.category) {
-                            case 'kicked':
-                            case 'orphan':
-                                confirmsToDelete.push([
-                                    'hdel',
-                                    coin + ':blocksPendingConfirms',
-                                    r.blockHash
-                                ]);
-                                movePendingCommands.push([
-                                    'smove',
-                                    coin + ':blocksPending',
-                                    coin + ':blocksKicked',
-                                    r.serialized
-                                ]);
-                                if (r.canDeleteShares) {
-                                    moveSharesToCurrent(r);
-                                    roundsToDelete.push(
-                                        coin + ':shares:round' + r.height
-                                    );
-                                    roundsToDelete.push(
-                                        coin + ':shares:times' + r.height
-                                    );
-                                    if (pplnsWindowActive)
-                                        roundsToDelete.push(
-                                            coin +
-                                                ':shares:pplnsRound' +
-                                                r.height
-                                        );
-                                }
-                                return;
-                            case 'immature':
-                                confirmsUpdate.push([
-                                    'hset',
-                                    coin + ':blocksPendingConfirms',
-                                    r.blockHash,
-                                    r.confirmations || 0
-                                ]);
-                                return;
-                            case 'generate':
-                                confirmsToDelete.push([
-                                    'hdel',
-                                    coin + ':blocksPendingConfirms',
-                                    r.blockHash
-                                ]);
-                                movePendingCommands.push([
-                                    'smove',
-                                    coin + ':blocksPending',
-                                    coin + ':blocksConfirmed',
-                                    r.serialized
-                                ]);
-                                confirmedBlocks.push(r.serialized);
-                                roundsToDelete.push(
-                                    coin + ':shares:round' + r.height
-                                );
-                                roundsToDelete.push(
-                                    coin + ':shares:times' + r.height
-                                );
-                                if (pplnsWindowActive)
-                                    roundsToDelete.push(
-                                        coin + ':shares:pplnsRound' + r.height
-                                    );
-                                return;
-                        }
-                    });
-
-                    movePendingCommands.push(
-                        ...recentConfirmedCommands(coin, confirmedBlocks)
-                    );
-
-                    let finalRedisCommands: any = [];
-
-                    if (movePendingCommands.length > 0)
-                        finalRedisCommands =
-                            finalRedisCommands.concat(movePendingCommands);
-
-                    if (orphanMergeCommands.length > 0)
-                        finalRedisCommands =
-                            finalRedisCommands.concat(orphanMergeCommands);
-
-                    if (immatureUpdateCommands.length > 0)
-                        finalRedisCommands = finalRedisCommands.concat(
-                            immatureUpdateCommands
-                        );
-
-                    if (balanceUpdateCommands.length > 0)
-                        finalRedisCommands = finalRedisCommands.concat(
-                            balanceUpdateCommands
-                        );
-
-                    if (workerPayoutsCommand.length > 0)
-                        finalRedisCommands =
-                            finalRedisCommands.concat(workerPayoutsCommand);
-
-                    if (roundsToDelete.length > 0)
-                        finalRedisCommands.push(['del'].concat(roundsToDelete));
-
-                    if (confirmsUpdate.length > 0)
-                        finalRedisCommands =
-                            finalRedisCommands.concat(confirmsUpdate);
-
-                    if (confirmsToDelete.length > 0)
-                        finalRedisCommands =
-                            finalRedisCommands.concat(confirmsToDelete);
-
-                    if (paymentsUpdate.length > 0)
-                        finalRedisCommands =
-                            finalRedisCommands.concat(paymentsUpdate);
-
-                    if (totalPaid !== 0)
-                        finalRedisCommands.push([
-                            'hincrbyfloat',
-                            coin + ':stats',
-                            'totalPaid',
-                            totalPaid
-                        ]);
-
-                    if (finalRedisCommands.length === 0) {
+                function (books: any, callback: any) {
+                    if (books.length === 0) {
                         callback();
                         return;
                     }
 
                     startRedisTimer();
-                    execCommands(redisClient, finalRedisCommands).then(
+                    execCommands(redisClient, books).then(
                         function () {
                             endRedisTimer();
                             callback();
                         },
                         function (error: any) {
                             endRedisTimer();
-                            //clearInterval(paymentInterval);
-                            clearTimeout(paymentInterval);
-                            disablePeymentProcessing = true;
-
+                            // Redis goes on after a command that it refuses
                             logger.error(
                                 logSystem,
                                 logComponent,
-                                'Payments sent but could not update redis. ' +
-                                    JSON.stringify(error.message) +
-                                    ' Disabling payment processing to prevent possible double-payouts. The redis commands in ' +
-                                    coin +
-                                    '_finalRedisCommands.txt must be ran manually'
-                            );
-
-                            fs.writeFile(
-                                coin + '_finalRedisCommands.txt',
-                                JSON.stringify(finalRedisCommands),
-                                function (err) {
-                                    if (err)
-                                        logger.error(
-                                            'Could not write finalRedisCommands.txt, you are fucked.'
-                                        );
-                                }
+                                'Could not write the books of this run: ' +
+                                    (error.errorIndexes
+                                        ? error.errorIndexes
+                                              .map(
+                                                  (i: number) =>
+                                                      books[i].join(' ') +
+                                                      ': ' +
+                                                      error.replies[i]?.message
+                                              )
+                                              .join('; ')
+                                        : error.message)
                             );
                             callback();
                         }
@@ -3886,12 +3985,10 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                 }
             ],
             function () {
-                if (!disablePeymentProcessing) {
-                    paymentInterval = setTimeout(
-                        processPayments,
-                        paymentIntervalSecs * 1000
-                    );
-                }
+                paymentInterval = setTimeout(
+                    processPayments,
+                    paymentIntervalSecs * 1000
+                );
 
                 const paymentProcessTime = Date.now() - startPaymentProcess;
                 logger.debug(

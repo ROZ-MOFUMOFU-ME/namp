@@ -34,7 +34,7 @@ into Step 3.
 | 1    | 957-1215  | Build `workers` from `coin:balances`, `rounds` from `coin:blocksPending`  |
 | 2    | 1222-1380 | `gettransaction` per round → `round.category`, `round.reward`             |
 | 3    | 1389-1973 | Per-round shares + pplnt times → `worker.reward` / `worker.immature`      |
-| 4    | 1980-2315 | Build/send the `sendmany` RPC; record `coin:payments`                     |
+| 4    | 1980-2315 | `coin:paymentSending`, then `sendmany`; its books with `coin:payments`    |
 | 5    | 2320-2544 | Final writes: balances, payouts, immature, move blocks, delete round keys |
 
 Step 1 parses the finder (`paymentProcessor.ts:985`):

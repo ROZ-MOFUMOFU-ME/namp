@@ -87,28 +87,29 @@ generated commit list, this file the summary.
   request now ends with an error also when the answer breaks off, is not JSON
   (a daemon that shuts down says `503` in HTML) or refuses the login; it used
   to end with nothing at all.
-- A payment whose answer is lost is not made again by the same process. When
-  the daemon stopped, or the connection broke, before the answer to
-  `sendmany` (Ethash: `eth_sendTransaction`) was there, it may have paid; but
-  the balances were left as they were, and the next run paid them a second
-  time. Payments of that pool now stop in that payment process, and the log
-  says to look into the wallet first. A new payment process pays again, also
-  the one that namp starts 2 seconds after a crash. What to do before that:
-  [When the answer to a payment is lost](docs/guide.md#when-the-answer-to-a-payment-is-lost),
-  and for Ethash [ethash.md](docs/ethash.md#block-maturity-and-payouts).
-  (Without any connection nothing was sent, and the next run tries again.)
+- No payment is made twice, or is missing in the books, when the daemon, Redis or
+  the payment process fails in the middle of it. When the answer to `sendmany`
+  (Ethash: `eth_sendTransaction`) was lost, the next run paid the same balances a
+  second time, and when Redis failed right after a payment, or namp was killed,
+  the books missed it. A run now writes the payment to `<coin>:paymentSending`
+  before it asks the daemon, and the books take it once. The next run, also the
+  one of a new payment process, first finds out what became of it, and payments
+  go on by themselves. `<coin>_finalRedisCommands.txt` is no longer written. What
+  to look at before you go back to an older version, or change the payment daemon:
+  [When the answer to a payment is lost](docs/guide.md#when-the-answer-to-a-payment-is-lost).
 - An entry below 0 in `<coin>:balances` is a debt: it counts against the other
   entries of the same address, which is paid only what it earns beyond it.
   That is how the guide books a payment that went out but is in no books.
   Before, the Bitcoin-type payments could drop it (the entry that came next
   replaced it in the sum) and the Ethash ones left it out.
-- Ethash: the books of a payout are written all at once. They took several
+- Ethash: a payout is signed before it is sent (`eth_signTransaction`, then
+  `eth_sendRawTransaction`), so that the same one can be sent again and gets into
+  the chain once; the node must have both methods. Its books took several
   commands, and when Redis failed between two of them, the next run paid the
-  rest of the balance again. When it fails now, payouts stop and the log has
-  the transaction. Each payment run ends with `Finished interval` in the log,
-  as on the other pools. A wallet that its rigs spell in two ways (`0xAbC…`,
-  `0xabc…`) is paid as one, and a balance that is no number is refused, not paid
-  in every run.
+  rest of the balance again; now they are written all at once. Each payment run
+  ends with `Finished interval` in the log, as on the other pools. A wallet that
+  its rigs spell in two ways (`0xAbC…`, `0xabc…`) is paid as one, and a balance
+  that is no number is refused, not paid in every run.
 - Ethash: two blocks of one height are both credited. A block and the uncles
   that the pool has at its height share one round; the first one settled took
   the round's shares with it, and the reward of every other one (less the pool

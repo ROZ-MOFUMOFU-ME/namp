@@ -1,16 +1,19 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import { createRequire } from 'node:module';
 import type net from 'node:net';
 
+import { brokenWay } from './helpers/brokenRedis.ts';
 import { ADDRESS, HOST, until, within } from './helpers/mockNetwork.ts';
 
 /*
  * When a found block is given up (Bitcoin-type payments). Another daemon of
  * the pool may have taken it: the payment daemon then does not know it until
  * it has come that far, or is on another branch for a while. And what happens
- * when the payment daemon stops in the middle of it all.
+ * when the payment daemon, Redis or the process stops in the middle of it all:
+ * nobody is paid twice, and every payment is in the books.
  *
  * Real Redis on REDIS_TEST_PORT (default 6399, skipped when absent); the
  * wallet is a mock.
@@ -59,6 +62,7 @@ redisModule.createClient = (...args: any[]) => {
 };
 const { default: setupPayments } = await import('../src/paymentProcessor.ts');
 const wallets: http.Server[] = [];
+const ways: Array<{ close(): void }> = [];
 
 let redis: any;
 let available = false;
@@ -96,6 +100,7 @@ after(async () => {
                     wallet.close(() => resolve());
                 })
         ]),
+        ['the broken ways', () => ways.forEach((way) => way.close())],
         [
             'the keys of this run',
             async () => {
@@ -158,9 +163,27 @@ interface Wallet {
     stops?: 'says so in HTML' | 'breaks off';
     /** The payments it was asked for, and what it makes of the next one. */
     payments?: any[];
-    paying?: 'refuses' | 'short of funds once' | Wallet['stops'];
+    paying?:
+        | 'refuses'
+        | 'refuses, but has it'
+        | 'short of funds once'
+        | 'no txid'
+        | Wallet['stops'];
+    /** A payment whose answer is lost was not made at all. */
+    forgets?: boolean;
+    /** What it has sent. */
+    sent?: Array<{
+        txid: string;
+        amounts: Record<string, number>;
+        confirmations?: number;
+        abandoned?: boolean;
+    }>;
+    /** What else happens before it answers. */
+    meanwhile?: (method: string) => Promise<unknown>;
     /** As before 0.17: the wallet fields are in validateaddress. */
     old?: boolean;
+    /** The addresses that it writes in another way than the miner. */
+    writes?: Record<string, string>;
 }
 
 function startWallet(wallet: Wallet) {
@@ -174,13 +197,39 @@ function startWallet(wallet: Wallet) {
                 if (wallet.old) break;
                 return { ismine: true };
             case 'validateaddress':
-                return { isvalid: true, ...(wallet.old && { ismine: true }) };
+                return {
+                    isvalid: true,
+                    address: wallet.writes?.[param] ?? param,
+                    ...(wallet.old && { ismine: true })
+                };
             case 'getblockcount':
                 return wallet.height;
             case 'getblockhash':
-                return param > wallet.height
+                return param > wallet.height || param < 0
                     ? { code: -8, message: 'Block height out of range' }
-                    : (wallet.chain[param] ?? 'someone else');
+                    : (wallet.chain[param] ?? `block ${param}`);
+            case 'listsinceblock': {
+                // all that is not in the chain up to that block
+                const since = Number(String(param).split(' ')[1]);
+                assert.ok(Number.isInteger(since), `no such block: ${param}`);
+                const transactions = (wallet.sent ?? [])
+                    .filter(
+                        ({ confirmations: n = 0 }) =>
+                            n <= 0 || wallet.height - n + 1 > since
+                    )
+                    .flatMap(({ amounts, confirmations = 0, ...rest }) =>
+                        Object.entries(amounts).flatMap(([address, amount]) => {
+                            const time = Math.floor(Date.now() / 1000);
+                            const entry = { address, confirmations, time };
+                            // the address is the wallet's own
+                            return [
+                                { category: 'send', amount: -amount },
+                                { category: 'receive', amount }
+                            ].map((part) => ({ ...entry, ...part, ...rest }));
+                        })
+                    );
+                return { transactions, lastblock: 'the last' };
+            }
             case 'getblock':
                 return Object.values(wallet.chain).includes(param)
                     ? { hash: param, height: ROUND, confirmations: 1 }
@@ -198,17 +247,22 @@ function startWallet(wallet: Wallet) {
                     // as the processor reads it
                     return { code: -6, message: 'insufficient funds' };
                 }
+                if (wallet.paying === 'no txid') return null;
+                // as before 0.13
+                if (wallet.paying === 'refuses, but has it')
+                    return { code: -4, message: 'Transaction commit failed' };
                 return wallet.paying
                     ? { code: -4, message: 'Transaction too large' }
-                    : `payment ${wallet.payments!.length}`;
+                    : wallet.sent!.at(-1)!.txid;
         }
         return { code: -32601, message: 'Method not found' };
     };
     const server = http.createServer((req, res) => {
         let body = '';
         req.on('data', (chunk) => (body += chunk));
-        req.on('end', () => {
+        req.on('end', async () => {
             const asked = JSON.parse(body);
+            await wallet.meanwhile?.(asked.method);
             if (wallet.down) {
                 const methods = [asked].flat().map((one: any) => one.method);
                 (wallet.dropped ??= []).push(methods);
@@ -217,11 +271,18 @@ function startWallet(wallet: Wallet) {
             let { stops } = wallet;
             if (asked.method === 'sendmany') {
                 (wallet.payments ??= []).push(asked.params[1]);
+                const { paying } = wallet;
+                if (paying === 'says so in HTML' || paying === 'breaks off')
+                    stops = paying;
                 if (
-                    wallet.paying === 'says so in HTML' ||
-                    wallet.paying === 'breaks off'
+                    stops || paying === 'no txid'
+                        ? !wallet.forgets
+                        : !paying || paying === 'refuses, but has it'
                 )
-                    stops = wallet.paying;
+                    (wallet.sent ??= []).push({
+                        txid: `payment ${wallet.payments!.length}`,
+                        amounts: asked.params[1]
+                    });
             }
             if (stops === 'says so in HTML')
                 return void res.writeHead(503).end('<html>Unavailable</html>');
@@ -263,35 +324,42 @@ async function payments(wallet: Wallet, blocks: string[], options: any = {}) {
         );
     await redis.hSet(`${coin}:shares:round${ROUND}`, MINER, '7');
 
-    const port = await startWallet(wallet);
     const logs: string[] = [];
     const log =
         (severity: string) =>
         (...args: any[]) =>
             logs.push(`${severity} ${args.join(' ')}`);
-    process.env.pools = JSON.stringify({
-        [coin]: {
-            coin: { name: coin, symbol: 'PAY', algorithm: 'sha256' },
-            address: ADDRESS,
-            redis: { host: REDIS_HOST, port: PORT },
-            paymentProcessing: {
-                enabled: true,
-                paymentInterval: INTERVAL,
-                minimumPayment: 1000, // credits only: nothing is sent
-                minConf: 101,
-                daemon: { host: HOST, port, user: 'u', password: 'p' },
-                ...options
+    /** A new payment process: the one before makes no more runs. */
+    const start = async (port: number, redisPort = PORT) => {
+        process.env.pools = JSON.stringify({
+            [coin]: {
+                coin: { name: coin, symbol: 'PAY', algorithm: 'sha256' },
+                address: ADDRESS,
+                redis: { host: REDIS_HOST, port: redisPort },
+                paymentProcessing: {
+                    enabled: true,
+                    paymentInterval: INTERVAL,
+                    minimumPayment: 1000, // credits only: nothing is sent
+                    minConf: 101,
+                    daemon: { host: HOST, port, user: 'u', password: 'p' },
+                    ...options
+                }
             }
-        }
-    });
-    nextRun = nextTry = undefined;
-    setupPayments({
-        debug: log('debug'),
-        warning: log('warning'),
-        error: log('error'),
-        special: log('special')
-    } as any);
-    await until('the first run or try is planned', () => nextRun || nextTry);
+        });
+        nextRun = nextTry = undefined;
+        setupPayments({
+            debug: log('debug'),
+            warning: log('warning'),
+            error: log('error'),
+            special: log('special')
+        } as any);
+        await until(
+            'the first run or try is planned',
+            () => nextRun || nextTry
+        );
+    };
+    const port = await startWallet(wallet);
+    await start(port, options.redisPort);
 
     const blocksIn = async (kind: string) =>
         (await redis.sMembers(`${coin}:blocks${kind}`))
@@ -299,7 +367,9 @@ async function payments(wallet: Wallet, blocks: string[], options: any = {}) {
             .sort();
     return {
         coin,
+        port,
         logs,
+        start,
         async tryAgain() {
             const again = nextTry!;
             nextTry = undefined;
@@ -310,17 +380,14 @@ async function payments(wallet: Wallet, blocks: string[], options: any = {}) {
             const run = nextRun!;
             nextRun = undefined;
             run();
-            await until('the next run is planned', () => nextRun, 2000);
+            await until('the next run is planned', () => nextRun, 5000);
         },
-        /** The last one: no other is planned after it. */
-        async lastRun() {
-            const ended = () => logs.filter((l) => l.includes('Finished'));
-            const before = ended().length;
-            const run = nextRun!;
-            nextRun = undefined;
-            run();
-            await until('the run ends', () => ended().length > before, 2000);
-            assert.equal(nextRun, undefined);
+        /** The records of the payments; none may still be on its way. */
+        async records() {
+            assert.equal(await redis.exists(`${coin}:paymentSending`), 0);
+            return (await redis.zRange(`${coin}:payments`, 0, -1)).map(
+                (record: string) => JSON.parse(record)
+            );
         },
         async books() {
             return {
@@ -573,17 +640,324 @@ test('a payment that was booked by hand is a debt: the address is paid what it e
         assert.deepEqual((await p.books()).confirmed, ['ours']);
     }
 });
-for (const paying of ['says so in HTML', 'breaks off'] as const) {
-    test(`the daemon stops while it makes the payments, and ${paying}: they may have been sent, and no others follow`, async (t) => {
+const paidOnce = { ...books, confirmed: ['ours'], paid: '49.9996' };
+/** A payment of 49.9996 whose answer is lost. */
+async function lostPayment(more: Partial<Wallet> = {}) {
+    const wallet: Wallet = { ...mature(), paying: 'breaks off', ...more };
+    const p = await payments(wallet, ['ours'], { minimumPayment: 1 });
+    await p.run();
+    assert.deepEqual(await p.books(), waiting);
+    assert.equal(wallet.payments!.length, 1);
+    assert.ok(p.logs.some((l) => l.includes('may have been sent')));
+    wallet.paying = undefined;
+    return { wallet, p };
+}
+for (const paying of ['says so in HTML', 'breaks off', 'no txid'] as const)
+    for (const next of ['the next run', 'a new process'])
+        test(`the answer to the payments is lost (${paying}): ${next} finds them in the wallet, and they are in the books`, async (t) => {
+            if (!available) return t.skip('no redis');
+            const { wallet, p } = await lostPayment({ paying });
+            if (next === 'a new process') await p.start(p.port);
+            for (let i = 0; i < 2; i++) {
+                await p.run();
+                assert.deepEqual(await p.books(), paidOnce);
+                assert.equal(wallet.payments!.length, 1);
+            }
+            const [{ time, ...record }, ...others] = await p.records();
+            assert.ok(Math.abs(Date.now() - time) < 60000);
+            assert.deepEqual(
+                [record, others],
+                [
+                    {
+                        txid: 'payment 1',
+                        shares: 7,
+                        paid: 49.9996,
+                        miners: 1,
+                        blocks: [ROUND],
+                        amounts: { [ADDRESS]: 49.9996 },
+                        balances: {},
+                        work: { [ADDRESS]: 7 }
+                    },
+                    []
+                ]
+            );
+            assert.equal(
+                await redis.hGet(`${p.coin}:stats`, 'totalPaid'),
+                '49.9996'
+            );
+        });
+
+for (const fails of [[], ['listsinceblock']])
+    test(`a payment that the daemon refuses after its wallet has taken it${fails.length ? ', and then it fails' : ''}: it is in the books, and not made again`, async (t) => {
         if (!available) return t.skip('no redis');
-        const wallet: Wallet = { ...mature(), paying };
+        const wallet: Wallet = { ...mature(), fails };
+        wallet.paying = 'refuses, but has it';
         const p = await payments(wallet, ['ours'], { minimumPayment: 1 });
-        await p.lastRun();
+        await p.run();
+        assert.deepEqual(await p.books(), fails.length ? waiting : paidOnce);
+        wallet.fails = wallet.paying = undefined;
+        await p.run();
+        assert.deepEqual(await p.books(), paidOnce);
+        assert.equal(wallet.payments!.length, 1);
+        assert.deepEqual(
+            (await p.records()).map(({ txid }: any) => txid),
+            ['payment 1']
+        );
+    });
+
+test('payments that the daemon has not made when it stopped are made again, 100 blocks later', async (t) => {
+    if (!available) return t.skip('no redis');
+    const { wallet, p } = await lostPayment({ forgets: true });
+    wallet.height += 99;
+    await p.run();
+    assert.deepEqual(await p.books(), waiting);
+    assert.equal(wallet.payments!.length, 1);
+    wallet.height += 1;
+    await p.run();
+    assert.deepEqual(await p.books(), paidOnce);
+    assert.equal(wallet.payments!.length, 2);
+    assert.deepEqual(
+        (await p.records()).map(({ txid }: any) => txid),
+        ['payment 2']
+    );
+});
+
+test('nothing is paid while the daemon does not say how far it is', async (t) => {
+    if (!available) return t.skip('no redis');
+    const wallet: Wallet = { ...mature(), fails: ['getblockcount'] };
+    const p = await payments(wallet, ['ours'], { minimumPayment: 1 });
+    await p.run();
+    assert.deepEqual(await p.books(), waiting);
+    assert.equal(wallet.payments, undefined);
+    wallet.fails = [];
+    await p.run();
+    assert.deepEqual(await p.books(), paidOnce);
+});
+
+test('a payment is not taken for another one that pays the same', async (t) => {
+    if (!available) return t.skip('no redis');
+    const { wallet, p } = await lostPayment({ forgets: true });
+    const amounts = { [ADDRESS]: 49.9996 };
+    wallet.sent = [
+        { txid: 'in the books', amounts },
+        { txid: 'in conflict', amounts, confirmations: -1 },
+        { txid: 'given up', amounts, abandoned: true },
+        { txid: 'before that', amounts, confirmations: 101 },
+        { txid: 'to another', amounts: { another: 49.9996 } }
+    ];
+    const anHourAgo = Date.now() - 3600000;
+    await redis.zAdd(`${p.coin}:payments`, {
+        score: anHourAgo,
+        value: JSON.stringify({ time: anHourAgo, txid: 'in the books' })
+    });
+    await p.run();
+    assert.deepEqual(await p.books(), waiting);
+
+    // and it is known when the daemon writes the address in another way
+    wallet.writes = { [ADDRESS]: 'the same' };
+    wallet.sent.push({ txid: 'it', amounts: { 'the same': 49.9996 } });
+    await p.run();
+    assert.deepEqual(await p.books(), paidOnce);
+    assert.equal(wallet.payments!.length, 1);
+    assert.deepEqual(
+        (await p.records()).map(({ txid }: any) => txid),
+        ['in the books', 'it']
+    );
+});
+
+/** What the guide has an operator do who has found the payment. */
+async function nameIt(coin: string, txid: string) {
+    const guide = await readFile(
+        new URL('../docs/guide.md', import.meta.url),
+        'utf8'
+    );
+    const [, script] = /redis-cli EVAL '([^']+)' 1 /.exec(guide)!;
+    const key = `${coin}:paymentSending`;
+    await redis.eval(script, { keys: [key], arguments: [txid] });
+}
+
+for (const settled of ['it is back', 'an operator has found the payment'])
+    test(`with another payment daemon, payments wait for the wallet that was asked, until ${settled}`, async (t) => {
+        if (!available) return t.skip('no redis');
+        const { wallet, p } = await lostPayment();
+        // it knows the block, but not the payment
+        const other: Wallet = { ...mature(), height: ROUND + 500 };
+        await p.start(await startWallet(other));
+        await p.run();
+        assert.deepEqual(await p.books(), waiting);
+        assert.ok(
+            p.logs.some((l) => l.includes(`wallet of ${HOST}:${p.port}`))
+        );
+        if (settled === 'it is back') await p.start(p.port);
+        else {
+            await nameIt(p.coin, 'a wrong one');
+            await nameIt(p.coin, 'payment 1');
+        }
+        for (let i = 0; i < 2; i++) {
+            await p.run();
+            assert.deepEqual(await p.books(), paidOnce);
+        }
+        assert.deepEqual(
+            (await p.records()).map(({ txid }: any) => txid),
+            ['payment 1']
+        );
+        assert.equal(wallet.payments!.length, 1);
+        assert.equal(other.payments, undefined);
+    });
+
+test('a transaction that pays only a part of it, or more: nothing is paid until an operator has looked', async (t) => {
+    if (!available) return t.skip('no redis');
+    // such as one whose other address the wallet takes for its own change
+    for (const found of ['the payment', 'another one']) {
+        const { wallet, p } = await lostPayment({ forgets: true });
+        const amounts = { [ADDRESS]: 49.9996, another: 1 };
+        wallet.sent = [{ txid: 'like it', amounts }];
+        wallet.height += 100;
+        await p.run();
         assert.deepEqual(await p.books(), waiting);
         assert.equal(wallet.payments!.length, 1);
-        assert.ok(p.logs.some((l) => l.includes('may have been sent')));
+        assert.ok(p.logs.some((l) => l.includes('like it')));
+
+        if (found === 'the payment') await nameIt(p.coin, 'like it');
+        else await redis.del(`${p.coin}:paymentSending`);
+        await p.run();
+        assert.deepEqual(await p.books(), paidOnce);
+        assert.deepEqual(
+            (await p.records()).map(({ txid }: any) => txid),
+            [found === 'the payment' ? 'like it' : 'payment 2']
+        );
+    }
+});
+
+test('the daemon fails while the last payment is looked for: the next run looks again', async (t) => {
+    if (!available) return t.skip('no redis');
+    const { wallet, p } = await lostPayment();
+    for (const method of ['getblockcount', 'getblockhash', 'listsinceblock']) {
+        wallet.fails = [method];
+        await p.run();
+        assert.deepEqual(await p.books(), waiting, method);
+    }
+    wallet.fails = [];
+    await p.run();
+    assert.deepEqual(await p.books(), paidOnce);
+    assert.equal(wallet.payments!.length, 1);
+});
+
+for (const written of [false, true])
+    test(`Redis breaks off ${written ? 'after' : 'before'} the books of a payment are written: they are written once`, async (t) => {
+        if (!available) return t.skip('no redis');
+        const way = await brokenWay(
+            { host: REDIS_HOST, port: PORT },
+            'ZADD',
+            written
+        );
+        ways.push(way);
+        const wallet = mature();
+        const p = await payments(wallet, ['ours'], {
+            minimumPayment: 1,
+            redisPort: way.port
+        });
+        for (let i = 0; i < 2; i++) {
+            await p.run();
+            assert.deepEqual(await p.books(), paidOnce);
+        }
+        assert.equal(way.broke(), true);
+        assert.equal(wallet.payments!.length, 1);
+        assert.equal((await p.records()).length, 1);
+        assert.equal(
+            await redis.hGet(`${p.coin}:stats`, 'totalPaid'),
+            '49.9996'
+        );
     });
-}
+
+test('what Redis is asked twice, as when its answer is lost, counts once', async (t) => {
+    if (!available) return t.skip('no redis');
+    const wallet = mature();
+    const p = await payments(wallet, ['ours'], { minimumPayment: 1 });
+    // as the client for Sentinel does when it has to connect again
+    const client = clients.at(-1);
+    const send = client.sendCommand;
+    let asked = 0;
+    client.sendCommand = async (...args: any[]) => {
+        asked++;
+        await send.apply(client, args);
+        return send.apply(client, args);
+    };
+    await p.run();
+    assert.equal(asked, 2); // before the payment, and after it
+    assert.deepEqual(await p.books(), paidOnce);
+    assert.equal(wallet.payments!.length, 1);
+    assert.equal((await p.records()).length, 1);
+});
+
+for (const its of ['is on its way', 'is in the books already'])
+    test(`nothing is sent when the payment of another process for this coin ${its}`, async (t) => {
+        if (!available) return t.skip('no redis');
+        const wallet = mature();
+        const p = await payments(wallet, ['ours'], { minimumPayment: 1 });
+        const key = `${p.coin}:paymentSending`;
+        const value = '{"txid":"its payment"}';
+        wallet.meanwhile = async (method) => {
+            // this run has read the balances by now
+            if (method !== 'listunspent') return;
+            if (its === 'is on its way') await redis.set(key, value);
+            else await redis.zAdd(`${p.coin}:payments`, { score: 1, value });
+        };
+        await p.run();
+        assert.deepEqual(await p.books(), waiting);
+        assert.equal(wallet.payments, undefined);
+        assert.equal(
+            await redis.get(key),
+            its === 'is on its way' ? value : null
+        );
+        assert.ok(p.logs.some((l) => l.includes('another process pays')));
+    });
+
+test('the payment of another process stays when the daemon refuses ours', async (t) => {
+    if (!available) return t.skip('no redis');
+    const wallet: Wallet = { ...mature(), paying: 'refuses' };
+    const p = await payments(wallet, ['ours'], { minimumPayment: 1 });
+    const key = `${p.coin}:paymentSending`;
+    wallet.meanwhile = async (method) => {
+        // it has settled ours, and goes on
+        if (method === 'listsinceblock') await redis.set(key, 'its payment');
+    };
+    await p.run();
+    assert.equal(wallet.payments!.length, 1);
+    assert.equal(await redis.get(key), 'its payment');
+});
+
+test('a balance that is no number stops the payments until it is put right', async (t) => {
+    if (!available) return t.skip('no redis');
+    const wallet = mature();
+    const p = await payments(wallet, ['ours'], { minimumPayment: 1 });
+    await redis.hSet(`${p.coin}:balances`, MINER, '1x');
+    await p.run();
+    assert.deepEqual(await p.books(), { ...waiting, balance: '1x' });
+    assert.equal(wallet.payments, undefined);
+    await redis.hSet(`${p.coin}:balances`, MINER, '1');
+    await p.run();
+    assert.deepEqual(wallet.payments, [{ [ADDRESS]: 50.9996 }]);
+    assert.equal((await p.books()).balance, '0');
+});
+
+test('a part of the books that Redis refuses is in the log, and the payment is not made again', async (t) => {
+    if (!available) return t.skip('no redis');
+    const wallet = mature();
+    const p = await payments(wallet, ['ours'], { minimumPayment: 1 });
+    await redis.hSet(`${p.coin}:payouts`, MINER, 'x');
+    for (let i = 0; i < 2; i++) {
+        await p.run();
+        assert.deepEqual(await p.books(), { ...paidOnce, paid: 'x' });
+        assert.equal(wallet.payments!.length, 1);
+    }
+    assert.ok(
+        p.logs.some((l) =>
+            l.includes(`hincrbyfloat ${p.coin}:payouts ${MINER} 49.9996: ERR`)
+        ),
+        p.logs.join('\n')
+    );
+});
 
 test('the payment daemon goes away during the check of two blocks: the next run comes, and does it', async (t) => {
     if (!available) return t.skip('no redis');

@@ -179,34 +179,25 @@ Two clocks, because maturity and money are different jobs:
   batch transfers and save fees, and they no longer leave matured blocks
   showing as pending while they wait.
 
-When the node's answer to a transfer is lost, the transfer may have been sent;
-when Redis fails right after a transfer, the books may miss it. In both cases
-the payment process sends no more for that pool (blocks still mature and are
-credited), and the log says `No more payouts`, with the wallet and the amount.
-As with the other pools, that holds only while that payment process runs: first
-turn payments off, as in step 1 of
-[the guide](guide.md#when-the-answer-to-a-payment-is-lost). Start the node that
-sent the transfer again (it does not tell which requests it is still at), and
-wait until it is in sync. Then go back from the first such line to where all
-payouts in `<coin>:payments` are settled, or to its start: the receipt of each
-(`eth_getTransactionReceipt` of its `txid`) has `status` `0x1`, and its block is
-`minConf` blocks deep. For all that is later:
+A payout is signed first (`eth_signTransaction`), then written to Redis with all
+that the books get for it (`<coin>:paymentSending`), then sent; then the books
+take it, once, and the key goes with that. When the node's answer is lost, Redis
+fails or namp is killed in the middle of it, the next payment run, also the one
+of a new payment process, goes on with the same transaction, and sends it again
+if the node does not have it. The chain takes a signed transaction once: nobody
+is paid twice, and no payout is missing in the books.
 
-1. Use up the nonces of the transfers that may still be on their way: send 0
-   from the pool's address to itself (`eth_sendTransaction`, after
-   `personal_unlockAccount` when the pool has an `accountPassword`), once for
-   each `No more payouts` line, once for each payout without a receipt, and a
-   few times more (each costs only its fee).
-2. Wait until the last of them is in a block that is `minConf` blocks deep. Then
-   every nonce before its own is used, and no transfer from before can get in
-   any more, when nothing else sends from the pool's address.
-3. Compare the transfers to miners (an explorer that is in sync lists those from
-   the pool's address) with the `txid`s in `<coin>:payments`. One that succeeded
-   (`status` `0x1` in its receipt) and is not there is not in the books: put it
-   in, as in step 4 of the guide. A payout there without a receipt, or with
-   `status` `0x0`, was not paid: take it out, as in that step.
-4. Set `enabled` to `true` again and restart namp, again while no pool is in a
-   payment run. While you cannot tell what was paid, keep payments off.
+While the node refuses it, the other payouts wait, and each run says why
+(`… cannot be sent yet (…)`). When another transaction from the pool's address
+has its nonce, the payout is made again, with a new one, 100 blocks later. (For
+that the node needs the state of 100 blocks ago. One that does not keep it says
+so in that line, and the payouts go on waiting: `DEL <coin>:paymentSending` when
+that transaction is 100 blocks deep.) If it waits for another reason that does not go away, use up the nonce
+yourself: set `paymentProcessing.enabled` to `false` and start namp again, see
+that the key is still there, send 0 from the pool's address to itself with the
+`nonce` that the key has, and turn payments on again. Before you go back to an
+older version of namp, or Redis to an older copy of its data, see
+[the guide](guide.md#when-the-answer-to-a-payment-is-lost).
 
 `blockReward` is the flat per-block subsidy. Chains that step their subsidy
 down over time declare a schedule in the **coin definition** instead, and it
@@ -275,9 +266,9 @@ block whose round has no shares on record is credited to its finder, and the
 log says `has no shares on record`.
 
 Payouts aggregate every rig of a wallet, and any wallet at or above
-`minimumPayment` is paid with a single `eth_sendTransaction` from the pool
-`address` — which **must be an account the node holds a key for**. Check the
-two agree before you rely on payouts:
+`minimumPayment` is paid with a single transaction from the pool `address`,
+which the node signs (`eth_signTransaction`): it **must be an account the node
+holds a key for**. Check the two agree before you rely on payouts:
 
 ```bash
 curl -s -X POST -H 'Content-Type: application/json' \

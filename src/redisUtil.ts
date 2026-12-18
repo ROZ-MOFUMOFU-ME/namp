@@ -236,6 +236,9 @@ export function execCommands(
     return multi.exec();
 }
 
+/** A number as Redis reads it, too: not '1x' (parseFloat), ' 1' or '0b1'. */
+export const DECIMAL = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i;
+
 /* Convert a raw flat HGETALL reply ([field, value, ...]) into an object. */
 export function flatRepliesToObject(reply: string[]): Record<string, string> {
     const obj: Record<string, string> = {};

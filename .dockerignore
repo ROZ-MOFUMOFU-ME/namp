@@ -5,7 +5,6 @@ dist
 *.tsbuildinfo
 *.log
 .bootlog
-*_finalRedisCommands.txt
 .github
 .circleci
 

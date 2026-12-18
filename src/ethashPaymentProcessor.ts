@@ -1,9 +1,17 @@
 import daemonModule, { mayBeDone } from './daemon.ts';
 import {
     createRedisClient,
+    DECIMAL,
     execCommands,
     recentConfirmedCommands
 } from './redisUtil.ts';
+import {
+    bookSending,
+    dropSending,
+    readSending,
+    startSending,
+    type Sending
+} from './paymentSending.ts';
 import { pplnsPercents, parsePplnsEntry } from './pplnsLogic.ts';
 import type { Logger } from './logUtil.ts';
 
@@ -25,9 +33,9 @@ import type { Logger } from './logUtil.ts';
  *        shares return to the current round
  *
  * Credits are split over the round's shares in wei (BigInt; a float cannot
- * hold wei) and kept in coins, with 8 decimals, in <coin>:balances. Payouts
- * send eth_sendTransaction from the pool address — the node must hold that
- * key — optionally unlocking it first with personal_unlockAccount.
+ * hold wei) and kept in coins, with 8 decimals, in <coin>:balances. The node
+ * signs the payouts (eth_signTransaction) from the pool address — it must hold
+ * that key — optionally unlocking it first with personal_unlockAccount.
  */
 
 const UNCLE_DEPTH = 7;
@@ -37,9 +45,6 @@ const UNCLE_DEPTH = 7;
  * pre-v1.1.0 wei value sitting in a field that now holds coins.
  */
 const LEGACY_WEI_THRESHOLD = 1e12;
-
-/** A number as Redis reads it, too: not '1x' (parseFloat), ' 1' or '0b1'. */
-const DECIMAL = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i;
 
 /**
  * Reward for a block at a given height, in wei.
@@ -206,7 +211,7 @@ function SetupForPool(
         });
     }
 
-    const hex = (n: number) => '0x' + n.toString(16);
+    const hex = (n: number | bigint) => '0x' + n.toString(16);
     const sameNonce = (a: any, b: any) =>
         String(a || '').toLowerCase() === String(b || '').toLowerCase();
 
@@ -554,17 +559,97 @@ function SetupForPool(
         payoutErrors: 0
     };
 
-    // Sent or not, nobody knows; or sent, and the books may miss it.
-    let payoutLost = false;
+    async function book(sending: Sending) {
+        await bookSending(redisClient, coin, sending, (message) =>
+            logger.error(logSystem, logComponent, message)
+        );
+        const { paid, address, txid } = sending.payment;
+        cycle.paid++;
+        logger.special(
+            logSystem,
+            logComponent,
+            `Paid ${paid} ${poolOptions.coin.symbol} to ${address} (${txid})`
+        );
+    }
+
+    /**
+     * Gives it to the node, unless that has it already. Returns the node's error
+     * when it refuses it and does not have it: then it was not sent. Fails when
+     * nobody knows.
+     */
+    async function send({ raw, payment }: Sending): Promise<any> {
+        const known = () => rpc('eth_getTransactionByHash', [payment.txid]);
+        if (await known()) return null;
+        try {
+            await rpc('eth_sendRawTransaction', [raw]);
+        } catch (e: any) {
+            if (!(await known())) {
+                if (mayBeDone(e)) throw e;
+                return e;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The last payout, when the books do not have it yet: an answer was lost, or
+     * the process ended in the middle. It is signed, so it can be sent again:
+     * the chain takes it once. True when that is settled, and payouts can go on.
+     */
+    async function settleLastPayout() {
+        const sending = await readSending(redisClient, coin);
+        if (!sending) return true;
+        const { paid, address, txid } = sending.payment;
+        const it = `The payout of ${paid} ${poolOptions.coin.symbol} to ${address} (${txid})`;
+        const refusal = await send(sending);
+        if (refusal) {
+            // It can never get in once another transaction has its nonce. That
+            // is final 100 blocks later (a node has the state of 128 blocks).
+            // After it has started again, it has only the new ones for a while.
+            const height = parseInt(await rpc('eth_blockNumber', []), 16);
+            const why = [refusal.message];
+            const used = await rpc('eth_getTransactionCount', [
+                sending.from,
+                hex(Math.max(height - 100, 0))
+            ]).catch((e: any) => {
+                why.push(`its nonces 100 blocks ago: ${e?.message || e}`);
+                return '0x0';
+            });
+            if (!(parseInt(used, 16) > sending.nonce)) {
+                cycle.payoutErrors++;
+                logger.warning(
+                    logSystem,
+                    logComponent,
+                    `${it} cannot be sent yet (${why.join('; ')}), and the others wait for it`
+                );
+                return false;
+            }
+            await dropSending(redisClient, coin, sending);
+            logger.warning(
+                logSystem,
+                logComponent,
+                `${it} was not made: another transaction has its nonce ${sending.nonce}. It is made again`
+            );
+            return true;
+        }
+        await book(sending);
+        return true;
+    }
 
     async function processPayouts() {
-        if (payoutLost) return;
-        const balances = await redisClient.hGetAll(`${coin}:balances`);
+        if (!(await settleLastPayout())) return;
+        const read: any = await redisClient
+            .multi()
+            .hGetAll(`${coin}:balances`)
+            .zCard(`${coin}:payments`)
+            .exec();
+        const balances: Record<string, string> = read[0];
+        let payments: number = read[1];
         // Rigs share one wallet: aggregate "0xwallet.rig" entries per wallet.
         // Balances are stored in coins (the portal-wide unit); the transfer
         // amount is computed back in wei so nothing is lost in the send.
         // An entry below 0 is a debt: a payout that was booked by hand
-        // (docs/ethash.md, "Block maturity and payouts"). It counts against
+        // (docs/guide.md, "When the answer to a payment is lost"). It counts against
         // the other entries of the wallet, which is paid what is left.
         const byWallet: Record<
             string,
@@ -601,6 +686,7 @@ function SetupForPool(
         }
 
         let unlocked = false;
+        let nonce: number | undefined;
         for (const wallet of Object.keys(byWallet)) {
             const { total, workers } = byWallet[wallet];
             if (total < minPaymentWei) {
@@ -627,101 +713,104 @@ function SetupForPool(
                 }
             }
 
-            let txid: string;
-            try {
-                txid = await rpc('eth_sendTransaction', [
-                    {
-                        from: poolAddress,
-                        to: wallet,
-                        value: '0x' + total.toString(16)
-                    }
-                ]);
-            } catch (e: any) {
+            const failed = (e: any) => {
                 cycle.payoutErrors++;
-                if (mayBeDone(e)) {
-                    payoutLost = true;
-                    logger.error(
-                        logSystem,
-                        logComponent,
-                        `The answer to the payout of ${weiToCoins(total)} ${poolOptions.coin.symbol} ` +
-                            `to ${wallet} is lost (${e?.message || JSON.stringify(e)}), and it may have been sent. ` +
-                            'No more payouts, to prevent double ones: see docs/ethash.md, ' +
-                            '"Block maturity and payouts", before the pool is started again.'
-                    );
-                    return;
-                }
                 logger.error(
                     logSystem,
                     logComponent,
                     `Payout to ${wallet} failed: ${e?.message || e}; balance kept`
                 );
+            };
+
+            let sending: Sending;
+            try {
+                nonce ??= parseInt(
+                    await rpc('eth_getTransactionCount', [
+                        poolAddress,
+                        'pending'
+                    ]),
+                    16
+                );
+                const transfer = {
+                    from: poolAddress,
+                    to: wallet,
+                    value: hex(total)
+                };
+                const { raw, tx } = await rpc('eth_signTransaction', [
+                    {
+                        ...transfer,
+                        gas: await rpc('eth_estimateGas', [transfer]),
+                        gasPrice: await rpc('eth_gasPrice', []),
+                        nonce: hex(nonce)
+                    }
+                ]);
+                const paid = weiToCoins(total);
+                sending = {
+                    from: poolAddress,
+                    nonce,
+                    raw,
+                    payment: {
+                        time: Date.now(),
+                        txid: tx.hash,
+                        paid,
+                        miners: 1,
+                        blocks: [],
+                        amounts: { [wallet]: paid },
+                        address: wallet
+                    },
+                    books: [
+                        ...Object.keys(workers).flatMap((worker) => [
+                            // Subtract what was paid rather than zeroing: a
+                            // credit that landed between reading the balance
+                            // and sending must survive.
+                            [
+                                'HINCRBYFLOAT',
+                                `${coin}:balances`,
+                                worker,
+                                -workers[worker]
+                            ],
+                            // Lifetime paid per worker — what the UI's "paid"
+                            // column and the worker stats page read.
+                            [
+                                'HINCRBYFLOAT',
+                                `${coin}:payouts`,
+                                worker,
+                                workers[worker]
+                            ]
+                        ]),
+                        // Pool-wide total, shown next to the found blocks.
+                        ['HINCRBYFLOAT', `${coin}:stats`, 'totalPaid', paid]
+                    ]
+                };
+            } catch (e: any) {
+                failed(e);
                 continue;
             }
 
-            const paidCoins = weiToCoins(total);
-            const now = Date.now();
-            const books: Array<Array<string | number>> = [];
-            for (const worker of Object.keys(workers)) {
-                // Subtract what was paid rather than zeroing: a credit that
-                // landed between reading the balance and sending must survive.
-                books.push([
-                    'HINCRBYFLOAT',
-                    `${coin}:balances`,
-                    worker,
-                    -workers[worker]
-                ]);
-                // Lifetime paid per worker — what the UI's "paid" column and
-                // the worker stats page read.
-                books.push([
-                    'HINCRBYFLOAT',
-                    `${coin}:payouts`,
-                    worker,
-                    workers[worker]
-                ]);
-            }
-            // Pool-wide total, shown next to the found blocks.
-            books.push([
-                'HINCRBYFLOAT',
-                `${coin}:stats`,
-                'totalPaid',
-                paidCoins
-            ]);
-            books.push([
-                'ZADD',
-                `${coin}:payments`,
-                now,
-                JSON.stringify({
-                    time: now,
-                    txid,
-                    paid: paidCoins,
-                    miners: 1,
-                    blocks: [],
-                    amounts: { [wallet]: paidCoins },
-                    address: wallet
-                })
-            ]);
-            // All or nothing: a payout is in the books when its record is.
+            await startSending(redisClient, coin, sending, payments);
+            let refusal;
             try {
-                await execCommands(redisClient, books);
+                refusal = await send(sending);
             } catch (e: any) {
                 cycle.payoutErrors++;
-                payoutLost = true;
                 logger.error(
                     logSystem,
                     logComponent,
-                    `Paid ${paidCoins} ${poolOptions.coin.symbol} to ${wallet} (${txid}), ` +
-                        `but the books may miss it (${e?.message || e}). ` +
-                        'No more payouts, to prevent double ones: see docs/ethash.md, ' +
-                        '"Block maturity and payouts", before the pool is started again.'
+                    `The answer to the payout of ${sending.payment.paid} ${poolOptions.coin.symbol} ` +
+                        `to ${wallet} is lost (${e?.message || JSON.stringify(e)}): ` +
+                        'the next payout run goes on with it'
                 );
                 return;
             }
-            cycle.paid++;
-            logger.special(
-                logSystem,
-                logComponent,
-                `Paid ${paidCoins} ${poolOptions.coin.symbol} to ${wallet} (${txid})`
-            );
+            if (refusal) {
+                await dropSending(redisClient, coin, sending);
+                failed(refusal);
+                nonce = undefined; // another transaction may have it
+                continue;
+            }
+            nonce++;
+            await book(sending);
+            payments++;
         }
     }
 

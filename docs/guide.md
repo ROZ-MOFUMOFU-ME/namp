@@ -403,70 +403,79 @@ keep the directory when moving or reinstalling a pool.
 
 ### When the answer to a payment is lost
 
-A payment run sends all payments in one `sendmany`, and writes them to the
-books when the daemon names the transaction. When that answer is lost, because
-the daemon stopped or the connection broke in the middle of it, nobody knows
-whether the payments went out. The payment process then makes no more
-payments for that pool, so that nobody is paid twice, and the log says `The
-answer to sendmany is lost (…), and the payments may have been sent`; the
-warning before it has the addresses and the amounts. Miners go on.
+A payment run sends all payments in one `sendmany`. Just before it asks the
+daemon for that, it writes the payment, and all that the books get for it, to
+`<coin>:paymentSending` in Redis. The books take it once, when the daemon has
+named the transaction, and the key goes with that. So nobody is paid twice and
+no payment is missing in the books, also when the daemon stops, the connection
+breaks, Redis is away or namp is killed in the middle of it. Start again what
+has stopped; the rest is done by itself:
 
-That holds only while that payment process runs. A new one pays again: the one
-that namp starts 2 seconds after a crash of the old one, and the one that comes
-with each start of namp, by hand or by a process manager that restarts it every
-day. So:
+- The next payment run, also the one of a new payment process, finds the key and
+  looks into the wallet (`listsinceblock`). A transaction there that pays the
+  same to the same addresses, and that the books do not have, is the payment:
+  the books take it, and payments go on.
+- When the wallet does not have it, nothing is paid until the chain is 100
+  blocks further (`Nobody knows yet whether the last payment was sent`). Then it
+  was not sent, and it is made again.
+- While Redis is away after a payment, the payment process asks it every second
+  to take the books.
 
-1. Stop namp, and keep a process manager from starting it: then no payment
-   process runs, and the log is final. Do it while no pool is in a payment run
-   (each run ends with `Finished interval` in the log, at `logLevel` `debug`,
-   and the pool's next one begins `paymentInterval` seconds later): a run that
-   is cut off may be made twice, and the log does not say so. Set
-   `paymentProcessing.enabled` to `false` for each pool whose log says `is lost`
-   or `No more payouts`, and start namp again. Those pools pay nothing now, and
-   their miners go on.
-2. Wait until the daemon is in sync and done with the request: `getrpcinfo` no
-   longer lists the `sendmany` (a daemon without `getrpcinfo` is done with it
-   once it has been started again).
-3. Look for payments that are in the wallet and not in the books.
-   `listtransactions "*" 100 0` shows the last 100 entries,
-   `listtransactions "*" 100 100` the 100 before them, and so on: go back to
-   where the run with the first `is lost` line began (the pool's
-   `Finished interval` before it, or the start of namp). A payment has a `send`
-   entry for each address that the warning names, with what it pays there (an
-   `amount` below 0) and its `txid`. The books have it when `<coin>:payments`
-   has that `txid`, or that of one that pays the same and that it names in
-   `walletconflicts` (its fee was raised later, say). One with `confirmations`
-   below 0 pays nothing; of several that name each other, only the one that gets
-   1 or more does: wait for that. When the wallet has none that the books do not
-   have, nothing more was paid.
-4. Put each of them in the books, without waiting for its confirmations (the
-   pool does not wait for them either when the answer comes). Between `MULTI`
-   and `EXEC`, for each address, with what it paid there:
+Miners go on all the time. Some things need you:
 
-    ```
-    HINCRBYFLOAT <coin>:balances <address> -<paid>
-    HINCRBYFLOAT <coin>:payouts <address> <paid>
-    HINCRBYFLOAT <coin>:stats totalPaid <paid>
+- **The log asks what became of the payment.** It says `Only the wallet of …
+knows` when the pool has another payment daemon now: make the old one the
+  payment daemon again if you can. It says `… is not in the books, and pays a
+part of it, or more` when the wallet has a transaction that is like the
+  payment, but not the same. Nothing is paid until it is clear. The key has the
+  `amounts` of the payment, and the `height` of the chain at that time. Look in
+  an explorer for a transaction that pays them and that `<coin>:payments` does
+  not have (earlier payments may have paid the same), also among those that are
+  in no block yet. When there is one, write its `txid` into the key, and the next
+  run puts the payment in the books:
+
+    ```bash
+    redis-cli EVAL 'return redis.call("SET", KEYS[1], (redis.call("GET", KEYS[1]):gsub([["txid":"[^"]*"]], [["txid":"]] .. ARGV[1] .. [["]])))' 1 <coin>:paymentSending <txid>
     ```
 
-    and once, with all that it paid, so that the books have it from now on
-    (`<time>` is in milliseconds):
+    When there is still none once the chain is 100 blocks past that `height`,
+    `DEL <coin>:paymentSending`, and the payment is made again. Right before you
+    change the key, `GET` it once more: when the payment has been settled
+    meanwhile, it has the next one, or is gone.
 
-    ```
-    ZADD <coin>:payments <time> '{"time":<time>,"txid":"<txid>","paid":<all>}'
-    ```
+- **You go back to an older version.** It does not know the key, and makes the
+  payment again. Once no payment process runs, `EXISTS <coin>:paymentSending`
+  must say 0; otherwise start this version again until it does.
 
-    The balance may go below 0: that is a debt, set off against what the address
-    has earned in the blocks that are still in `<coin>:blocksPending`, and what
-    it will earn.
+- **Redis goes back in time**: it starts with an older copy of its data, or its
+  host crashes before the last writes are on the disk (`appendonly yes` keeps
+  that to about a second). What was paid since then would be paid again. Before
+  namp starts with such data, set `paymentProcessing.enabled` to `false`, compare
+  `<coin>:payments` with the wallet (`listtransactions`), and put what is missing
+  in the books by hand. Leave out the payment in `<coin>:paymentSending`, if there
+  is one: the first run takes care of it.
 
-    A payment that the books have and that pays nothing (`confirmations` below
-    0, and none that pays the same in its place) comes out with the same
-    commands, each sign the other way round, and with
-    `ZREM <coin>:payments '<its record>'` in place of the `ZADD`.
+By hand, a payment gets into the books between `MULTI` and `EXEC`: for each
+address, with what it was paid,
 
-5. Set `enabled` to `true` again and restart namp, again while no pool is in a
-   payment run. While you cannot tell what was paid, keep payments off.
+```
+HINCRBYFLOAT <coin>:balances <address> -<paid>
+HINCRBYFLOAT <coin>:payouts <address> <paid>
+HINCRBYFLOAT <coin>:stats totalPaid <paid>
+```
+
+and once, with all that was paid (`<time>` is in milliseconds),
+
+```
+ZADD <coin>:payments <time> '{"time":<time>,"txid":"<txid>","paid":<all>}'
+```
+
+A balance may go below 0: that is a debt, set off against what the address has
+earned in the blocks that are still in `<coin>:blocksPending`, and what it will
+earn. A payment that the books have and that pays nothing (`confirmations` below
+0 in `gettransaction`, and none that pays the same in its place) comes out of
+them with the same commands, each sign the other way round, and with
+`ZREM <coin>:payments '<its record>'` in place of the `ZADD`.
 
 Ethash pools: see [ethash.md](ethash.md#block-maturity-and-payouts).
 
@@ -510,7 +519,8 @@ then ignored:
   When no Sentinel answers at startup, the pool asks again every 5 seconds
   and takes no miners meanwhile (see above).
 - A failover can lose the writes of its last moment that had not reached the
-  replica yet. Run drills (`SENTINEL FAILOVER <name>`) at a quiet time.
+  replica yet. When `<coin>:paymentSending` is among them, that payment is made
+  again. Run drills (`SENTINEL FAILOVER <name>`) at a quiet time.
 
 ## Docker
 
