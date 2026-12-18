@@ -3,7 +3,8 @@ import {
     DECIMAL,
     describeRedis,
     execCommands,
-    recentConfirmedCommands
+    recentConfirmedCommands,
+    sendRawCommand
 } from './redisUtil.ts';
 import {
     bookSending,
@@ -1940,15 +1941,40 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                 ({ error, response }: any) =>
                     error
                         ? reject(
-                              new Error(
-                                  method +
-                                      ': ' +
-                                      (error.message || JSON.stringify(error))
+                              Object.assign(
+                                  new Error(
+                                      method +
+                                          ': ' +
+                                          (error.message ||
+                                              JSON.stringify(error))
+                                  ),
+                                  { code: error.code }
                               )
                           )
                         : resolve(response),
                 true
             )
+        );
+
+    // Those of the transactions that the books have: in the payments since that
+    // time, and a day before it, as clocks differ. Redis looks for them itself,
+    // and only their ids come back: a year of books is megabytes.
+    const inBooks = async (txids: string[], since: number) =>
+        new Set<string>(
+            (await sendRawCommand(redisClient, [
+                'EVAL',
+                `local asked, found = {}, {}
+                for i = 2, #ARGV do asked[ARGV[i]] = true end
+                for _, record in ipairs(redis.call('ZRANGEBYSCORE', KEYS[1], ARGV[1], '+inf')) do
+                    local txid = string.match(record, '"txid"%s*:%s*"([^"]*)"')
+                    if asked[txid or ''] then table.insert(found, txid) end
+                end
+                return found`,
+                '1',
+                coin + ':payments',
+                String((since - 86400) * 1000),
+                ...txids
+            ])) as any
         );
 
     // The payment on its way, if the wallet has sent it: its txid. It is known by
@@ -1971,14 +1997,10 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                 );
                 since = Math.min(since, entry.time);
             }
-        const booked = await redisClient.zRangeByScore(
-            coin + ':payments',
-            (since - 86400) * 1000, // a day for clocks that differ
-            '+inf'
-        );
-        const unknown = Object.keys(sent).filter(
-            (txid) => !booked.some((record) => record.includes(txid))
-        );
+        const txids = Object.keys(sent);
+        if (!txids.length) return undefined;
+        const booked = await inBooks(txids, since);
+        const unknown = txids.filter((txid) => !booked.has(txid));
         if (!unknown.length) return undefined;
 
         const asked: string[] = [];
@@ -2052,6 +2074,84 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                 payment.txid
         );
         return true;
+    }
+
+    // Payments that the books have, and that never went out. The daemon names the
+    // transaction as soon as its wallet has made it, also when the node refuses
+    // it right after that (a fee over -maxtxfee, for one): only its own log says
+    // so, and the miners never get it. So the node gets it once more, as it is.
+    // With the same txid and the same inputs, nobody is paid twice. One that the
+    // books do not have is left alone: a later run pays those miners.
+    async function sendAgain() {
+        const tip = await ask('getblockhash', [await ask('getblockcount', [])]);
+        const { transactions } = await ask('listsinceblock', [tip]);
+        const missing = new Map<string, number>();
+        for (const entry of transactions)
+            if (
+                entry.category === 'send' &&
+                entry.confirmations === 0 &&
+                !entry.abandoned
+            )
+                missing.set(entry.txid, entry.time);
+        if (missing.size)
+            for (const txid of await ask('getrawmempool', []))
+                missing.delete(txid);
+        if (!missing.size) return;
+
+        const booked = await inBooks(
+            [...missing.keys()],
+            Math.min(...missing.values())
+        );
+        // the oldest first: another one may spend its change
+        for (const [txid] of [...missing].sort((a, b) => a[1] - b[1])) {
+            if (!booked.has(txid)) continue;
+            try {
+                const tx = await ask('gettransaction', [txid]);
+                // a block, or abandontransaction, while the lists were read
+                if (
+                    tx.confirmations ||
+                    tx.details.some((d: any) => d.abandoned)
+                )
+                    continue;
+                if (!tx.hex) throw new Error('the daemon does not show it');
+                let pays = 0;
+                for (const { category, amount } of tx.details)
+                    if (category === 'send') pays += Math.abs(amount);
+                // a high fee is allowed, but not any fee
+                if (!(Math.abs(tx.fee) <= pays * 0.01))
+                    throw new Error(
+                        `its fee of ${tx.fee} is more than 1 % of the ${pays} that it pays`
+                    );
+                await sendWithAnyFee(tx.hex);
+                logger.special(
+                    logSystem,
+                    logComponent,
+                    'Sent a payment again that had not gone out; txid: ' + txid
+                );
+            } catch (error: any) {
+                logger.error(
+                    logSystem,
+                    logComponent,
+                    `The payment ${txid} is in the books, but has not gone out ` +
+                        '(docs/guide.md, "When a payment does not go out"): ' +
+                        error.message
+                );
+            }
+        }
+    }
+
+    // sendrawtransaction, with any fee: the highest fee rate has been its second
+    // parameter since 0.19 (0 for none), before that it was true, and old
+    // daemons have no such limit.
+    async function sendWithAnyFee(hex: string) {
+        for (const any of [[0], [true]])
+            try {
+                return await ask('sendrawtransaction', [hex, ...any]);
+            } catch (error: any) {
+                // -3: not of that type, -1: the help text
+                if (error.code !== -3 && error.code !== -1) throw error;
+            }
+        return ask('sendrawtransaction', [hex]);
     }
 
     const book = (sending: Sending) =>
@@ -3984,7 +4084,15 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                     );
                 }
             ],
-            function () {
+            async function () {
+                await sendAgain().catch((error) =>
+                    logger.error(
+                        logSystem,
+                        logComponent,
+                        'Could not look for payments that have not gone out: ' +
+                            error.message
+                    )
+                );
                 paymentInterval = setTimeout(
                     processPayments,
                     paymentIntervalSecs * 1000

@@ -177,7 +177,16 @@ interface Wallet {
         amounts: Record<string, number>;
         confirmations?: number;
         abandoned?: boolean;
+        /** The node did not take it: only the wallet has it. */
+        stays?: boolean;
+        time?: number;
+        fee?: number;
     }>;
+    /** The node takes none of the next payments, as when their fee is high. */
+    keeps?: boolean;
+    /** What it was given with sendrawtransaction, and what it makes of it. */
+    given?: string[];
+    takes?: (txid: string, fee: unknown) => object | undefined;
     /** What else happens before it answers. */
     meanwhile?: (method: string) => Promise<unknown>;
     /** As before 0.17: the wallet fields are in validateaddress. */
@@ -187,7 +196,7 @@ interface Wallet {
 }
 
 function startWallet(wallet: Wallet) {
-    const answer = (method: string, [param]: any[]): any => {
+    const answer = (method: string, [param, fee]: any[]): any => {
         if (wallet.fails?.includes(method))
             return { code: -28, message: 'Loading wallet...' };
         switch (method) {
@@ -234,7 +243,36 @@ function startWallet(wallet: Wallet) {
                 return Object.values(wallet.chain).includes(param)
                     ? { hash: param, height: ROUND, confirmations: 1 }
                     : { code: -5, message: 'Block not found' };
+            case 'getrawmempool':
+                return (wallet.sent ?? [])
+                    .filter((tx) => !tx.confirmations && !tx.stays)
+                    .map(({ txid }) => txid);
+            case 'sendrawtransaction': {
+                const tx = wallet.sent!.find(
+                    ({ txid }) => param === `hex of ${txid}`
+                )!;
+                const refused = wallet.takes?.(tx.txid, fee);
+                if (refused) return refused;
+                (wallet.given ??= []).push(tx.txid);
+                tx.stays = false;
+                return tx.txid;
+            }
             case 'gettransaction': {
+                const sent = wallet.sent?.find(({ txid }) => txid === param);
+                if (sent) {
+                    const { confirmations = 0, fee = -0.12 } = sent;
+                    const { amounts, abandoned } = sent;
+                    const details = Object.values(amounts).flatMap((amount) => [
+                        { category: 'send', amount: -amount, abandoned },
+                        { category: 'receive', amount }
+                    ]);
+                    return {
+                        confirmations,
+                        hex: `hex of ${param}`,
+                        fee,
+                        details
+                    };
+                }
                 const known = wallet.transactions[param];
                 if (!known) return { code: -5, message: 'Invalid or non...' };
                 const { category, confirmations } = known;
@@ -281,7 +319,8 @@ function startWallet(wallet: Wallet) {
                 )
                     (wallet.sent ??= []).push({
                         txid: `payment ${wallet.payments!.length}`,
-                        amounts: asked.params[1]
+                        amounts: asked.params[1],
+                        stays: wallet.keeps
                     });
             }
             if (stops === 'says so in HTML')
@@ -641,6 +680,175 @@ test('a payment that was booked by hand is a debt: the address is paid what it e
     }
 });
 const paidOnce = { ...books, confirmed: ['ours'], paid: '49.9996' };
+
+// What a daemon says to the highest fee rate of sendrawtransaction.
+const since019 = (_: string, fee: unknown) =>
+    fee === 0 ? undefined : { code: -26, message: 'absurdly-high-fee' };
+const before019 = (_: string, fee: unknown) =>
+    typeof fee === 'number'
+        ? { code: -3, message: 'Expected type bool, got number' }
+        : fee === true
+          ? undefined
+          : { code: -26, message: 'absurdly-high-fee' };
+const withoutLimit = (_: string, fee: unknown) =>
+    fee === undefined ? undefined : { code: -1, message: 'sendrawtransaction' };
+for (const takes of [since019, before019, withoutLimit])
+    test(`a payment that the node does not take goes out in the same run, with any fee (${takes.name})`, async (t) => {
+        if (!available) return t.skip('no redis');
+        const wallet: Wallet = { ...mature(), keeps: true, takes };
+        const p = await payments(wallet, ['ours'], { minimumPayment: 1 });
+        for (let i = 0; i < 2; i++) {
+            await p.run();
+            assert.deepEqual(await p.books(), paidOnce);
+            assert.deepEqual(wallet.given, ['payment 1']);
+        }
+        assert.equal(wallet.payments!.length, 1);
+        assert.deepEqual(
+            p.logs.filter((l) => l.startsWith('error')),
+            []
+        );
+    });
+
+test('only payments that the books have, and neither a block nor the node, are sent again', async (t) => {
+    if (!available) return t.skip('no redis');
+    const now = Math.floor(Date.now() / 1000);
+    const amounts = { [ADDRESS]: 6, another: 4 };
+    const cases: Array<[object, 'goes out' | 'is left' | 'is told']> = [
+        [{ time: now }, 'goes out'],
+        [{ time: now - 200 * 86400 }, 'goes out'],
+        // the clocks of the wallet and of the pool differ
+        [{ time: now - 86400, booked: -7200 }, 'goes out'],
+        [{ time: now - 86300, booked: 7200 }, 'goes out'],
+        // put in the books by hand, days later
+        [{ time: now - 7 * 86400, booked: 5 * 86400 }, 'goes out'],
+        [{ time: now - 60, fee: -0.1 }, 'goes out'],
+        [{ time: now - 50, fee: -0.1001 }, 'is told'],
+        [{ time: now, booked: null }, 'is left'],
+        [{ time: now, stays: false }, 'is left'],
+        [{ time: now, abandoned: true }, 'is left'],
+        [{ time: now, confirmations: 1 }, 'is left'],
+        [{ time: now, confirmations: -1 }, 'is left']
+    ];
+    const wallet: Wallet = { ...mature(), takes: since019, sent: [] };
+    const p = await payments(wallet, []);
+    for (const [i, [{ booked = 0, ...tx }]] of (cases as any).entries()) {
+        const txid = `tx ${i}.`;
+        wallet.sent!.push({ txid, amounts, stays: true, fee: -0.05, ...tx });
+        const time = (tx.time + booked) * 1000;
+        if (booked !== null)
+            await redis.zAdd(`${p.coin}:payments`, {
+                score: time,
+                value: JSON.stringify(
+                    { time, txid, paid: 10 },
+                    null,
+                    booked > 86400 ? 1 : 0 // by hand, with spaces
+                )
+            });
+    }
+    const all = (what: string) =>
+        cases.flatMap(([tx, then], i) =>
+            then === what ? [{ ...(tx as any), txid: `tx ${i}.` }] : []
+        );
+    for (let i = 0; i < 2; i++) {
+        await p.run();
+        // the oldest first
+        assert.deepEqual(
+            wallet.given,
+            all('goes out')
+                .sort((a, b) => a.time - b.time)
+                .map(({ txid }) => txid)
+        );
+    }
+    const told = p.logs.filter((l) => l.startsWith('error'));
+    assert.equal(told.length, 2); // once in each run
+    for (const line of told)
+        assert.match(line, /tx 6\. .* its fee of -0\.1001 is more than 1 % of/);
+});
+
+test('a payment that the node refuses again is in the log, the others go out, and the next run tries it again', async (t) => {
+    if (!available) return t.skip('no redis');
+    const time = Date.now() - 3600000;
+    const old = { txid: 'the old one', amounts: { [ADDRESS]: 100 } };
+    const wallet: Wallet = {
+        ...mature(),
+        sent: [{ ...old, stays: true, time: time / 1000 }],
+        keeps: true,
+        takes: (txid, fee) =>
+            since019(txid, fee) ??
+            (txid === 'the old one'
+                ? { code: -26, message: 'too-long-mempool-chain' }
+                : undefined)
+    };
+    const p = await payments(wallet, ['ours'], { minimumPayment: 1 });
+    await redis.zAdd(`${p.coin}:payments`, {
+        score: time,
+        value: JSON.stringify({ time, txid: 'the old one', paid: 100 })
+    });
+    for (let runs = 1; runs <= 2; runs++) {
+        await p.run();
+        assert.deepEqual(wallet.given, ['payment 1']);
+        const told = p.logs.filter((l) => l.startsWith('error'));
+        assert.equal(told.length, runs);
+        assert.match(told.at(-1)!, /the old one is in the books.*too-long/);
+    }
+    wallet.takes = since019;
+    await p.run();
+    assert.deepEqual(wallet.given, ['payment 1', 'the old one']);
+    assert.equal(wallet.payments!.length, 1);
+});
+
+test('the daemon fails while payments that did not go out are looked for: payments go on, and the next run looks again', async (t) => {
+    if (!available) return t.skip('no redis');
+    const wallet: Wallet = { ...mature(), keeps: true };
+    const p = await payments(wallet, ['ours'], { minimumPayment: 1 });
+    for (const method of [
+        'listsinceblock',
+        'getrawmempool',
+        'gettransaction',
+        'sendrawtransaction'
+    ]) {
+        // not while the run makes the payment
+        wallet.meanwhile = async (asked) => {
+            if (asked === method) wallet.fails = [method];
+        };
+        wallet.paying = undefined;
+        await p.run();
+        assert.equal(wallet.given, undefined, method);
+        assert.equal((await p.records()).length, 1, method);
+        assert.ok(
+            p.logs.some((l) => l.startsWith('error') && l.includes(method)),
+            method
+        );
+        wallet.fails = wallet.meanwhile = undefined;
+        p.logs.length = 0;
+    }
+    await p.run();
+    assert.deepEqual(wallet.given, ['payment 1']);
+    assert.deepEqual(await p.books(), paidOnce);
+    assert.equal(wallet.payments!.length, 1);
+});
+
+for (const [what, meanwhile] of Object.entries({
+    // it leaves the mempool
+    'gets its block': { confirmations: 1 },
+    // an operator has paid the miners in another way
+    'is abandoned': { abandoned: true, stays: true }
+}))
+    test(`a payment that ${what} while it is looked for is not sent again`, async (t) => {
+        if (!available) return t.skip('no redis');
+        const wallet = mature();
+        const p = await payments(wallet, ['ours'], { minimumPayment: 1 });
+        wallet.meanwhile = async (method) => {
+            // the wallet's list was read
+            if (method === 'getrawmempool')
+                Object.assign(wallet.sent![0], meanwhile);
+        };
+        await p.run();
+        assert.deepEqual(await p.books(), paidOnce);
+        assert.equal(wallet.given, undefined);
+        assert.ok(!p.logs.some((l) => l.startsWith('error')));
+    });
+
 /** A payment of 49.9996 whose answer is lost. */
 async function lostPayment(more: Partial<Wallet> = {}) {
     const wallet: Wallet = { ...mature(), paying: 'breaks off', ...more };
@@ -971,7 +1179,8 @@ test('the payment daemon goes away during the check of two blocks: the next run 
     wallet.down = true;
     await p.run();
     assert.deepEqual(wallet.dropped, [
-        ['getblockcount', 'getblock', 'getblock']
+        ['getblockcount', 'getblock', 'getblock'],
+        ['getblockcount'] // are all payments out?
     ]);
     assert.deepEqual(await p.books(), {
         ...waiting,

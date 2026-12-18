@@ -97,6 +97,15 @@ generated commit list, this file the summary.
   go on by themselves. `<coin>_finalRedisCommands.txt` is no longer written. What
   to look at before you go back to an older version, or change the payment daemon:
   [When the answer to a payment is lost](docs/guide.md#when-the-answer-to-a-payment-is-lost).
+- A payment that the node refuses goes out later. The daemon names a transaction
+  as soon as its wallet has made it. When the node refused it right after that (a
+  fee above `-maxtxfee`, change of too many payments without a block), only the
+  daemon's log said so: the books had the payment, and the miners never got it.
+  Each payment run now ends with a look for such payments, also old ones, and
+  gives the daemon the same transaction again, with any fee up to 1 % of what it
+  pays. If you have paid one of them in another way since then, run
+  `abandontransaction <txid>` before you upgrade. See
+  [When a payment does not go out](docs/guide.md#when-a-payment-does-not-go-out).
 - An entry below 0 in `<coin>:balances` is a debt: it counts against the other
   entries of the same address, which is paid only what it earns beyond it.
   That is how the guide books a payment that went out but is in no books.

@@ -479,6 +479,51 @@ them with the same commands, each sign the other way round, and with
 
 Ethash pools: see [ethash.md](ethash.md#block-maturity-and-payouts).
 
+### When a payment does not go out
+
+The daemon names the transaction of a payment as soon as its wallet has made it.
+When the node refuses it right after that, only the daemon's own log says so
+(`cannot be broadcast immediately`): the books have the payment, and the miners
+never get it. Two reasons are a fee above `-maxtxfee`, and change of too many
+payments that are in no block yet. The same can happen when the daemon is killed
+before another node has the payment.
+
+So each payment run ends with a look for payments that the books have, and
+neither a block nor the daemon's mempool. The daemon gets the same transaction
+once more, with any fee up to 1 % of what it pays, and the log says `Sent a
+payment again that had not gone out`. Nobody is paid twice: it has the same
+`txid` and spends the same coins.
+
+While it is still refused, each run logs `The payment … is in the books, but has
+not gone out` and the reason:
+
+- **`too-long-mempool-chain`, `too-large-cluster`, or `non-final` while the daemon
+  catches up**: nothing to do. It goes out after the next blocks.
+- **`its fee of … is more than 1 % of the …`**: send it yourself if that fee is
+  all right (daemons before 0.19 take `true` in place of the `0`):
+
+    ```bash
+    <coin>-cli sendrawtransaction "$(<coin>-cli gettransaction <txid> | jq -r .hex)" 0
+    ```
+
+- **`bad-txns-inputs-missingorspent`, `Missing inputs`**: it spends the change of a
+  transaction that has not gone out either, and that the books do not have: one
+  that you sent by hand, for example. Send that one with the command above, and
+  the payment follows in the next run.
+- **`the daemon does not show it`**: an old daemon, whose `gettransaction` has no
+  `hex`. Its wallet sends it again by itself, within about half an hour.
+
+A payment that the wallet has abandoned is left alone. So before you pay those
+miners in another way, run `<coin>-cli abandontransaction <txid>`, and pay them
+when `gettransaction <txid>` still says `"abandoned": true` a minute later. Newer
+daemons (seen with 31.1) also abandon a payment by themselves when they were
+killed right after it. After such a crash, look for `"abandoned": true` in the
+list below, and send a payment of the books with the command above.
+
+The run also finds payments from before namp did this. Look for them before you
+upgrade from 1.2.0 or older: they are the `send` entries with 0 `confirmations`
+in `listsinceblock <hash of the last block>` that `getrawmempool` does not have.
+
 ### Redis with a standby (Sentinel)
 
 With a replica on a second host and
