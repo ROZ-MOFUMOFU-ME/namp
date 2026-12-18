@@ -7,7 +7,9 @@ import {
     pplnsShareTotals,
     pplnsPercents,
     parsePplnsEntry,
-    pplnsWindowDiff
+    pplnsWindowDiff,
+    readPplnsWindow,
+    PPLNS_PIECE
 } from '../src/pplnsLogic.ts';
 
 const close = (a: number, b: number, eps = 1e-9) =>
@@ -126,4 +128,36 @@ test('pplnsWindowDiff: guards non-positive / non-finite -> 0', () => {
     assert.equal(pplnsWindowDiff(0, 4, 1), 0);
     assert.equal(pplnsWindowDiff(2, 4, 0), 0);
     assert.equal(pplnsWindowDiff(NaN, 4, 1), 0);
+});
+
+test('readPplnsWindow: reads a log as far as its window goes, and the split is that of the whole log', async () => {
+    // newest first, a few entries are no shares
+    const entries = Array.from({ length: 3 * PPLNS_PIECE + 1001 }, (_, i) =>
+        i % 50 === 7 ? 'broken' : `w${i % 3}:${(i % 11) / 7 + 0.1}`
+    );
+    const all = entries.map(parsePplnsEntry);
+    const shares = all.filter((share) => share !== null);
+    const sum = shares.reduce((total, { diff }) => total + diff, 0);
+    for (const windowDiff of [0, 0.05, 100, sum / 3, sum / 2, sum, 2 * sum]) {
+        let next = 0;
+        const read = await readPplnsWindow(async (start, stop) => {
+            assert.equal(start, next);
+            next = stop + 1;
+            return entries.slice(start, stop + 1);
+        }, windowDiff);
+        assert.deepEqual(
+            pplnsShareTotals(read, windowDiff),
+            pplnsShareTotals(shares, windowDiff)
+        );
+        const inside = selectPplnsWindow(shares, windowDiff).length;
+        const end = inside ? all.indexOf(shares[inside - 1]) + 1 : 0;
+        assert.equal(next, Math.ceil(end / PPLNS_PIECE) * PPLNS_PIECE);
+    }
+});
+
+test('readPplnsWindow: a log that cannot be read is an error, not an empty window', async () => {
+    const down = async () => {
+        throw new Error('Socket closed unexpectedly');
+    };
+    await assert.rejects(readPplnsWindow(down, 1), /Socket closed/);
 });

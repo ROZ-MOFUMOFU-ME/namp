@@ -115,3 +115,32 @@ export function parsePplnsEntry(entry: string): PplnsShare | null {
     if (!Number.isFinite(diff) || diff <= 0) return null;
     return { worker, diff };
 }
+
+/** How many shares of a log are read at a time. */
+export const PPLNS_PIECE = 2000;
+
+// Read a share log (newest first) as far as its window goes: what
+// selectPplnsWindow takes from these shares is what it takes from the whole
+// log. A log holds up to pplns.maxLogLength shares, most of them older than the
+// window, and a pool can have dozens of blocks waiting: all their logs in one
+// reply stayed unread for so long that Redis cut the connection off
+// (client-output-buffer-limit), at every try again.
+export async function readPplnsWindow(
+    read: (start: number, stop: number) => Promise<string[]>,
+    windowDiff: number
+): Promise<PplnsShare[]> {
+    const shares: PplnsShare[] = [];
+    if (!(windowDiff > 0)) return shares;
+    let acc = 0;
+    for (let start = 0; ; start += PPLNS_PIECE) {
+        const entries = await read(start, start + PPLNS_PIECE - 1);
+        for (const entry of entries) {
+            const share = parsePplnsEntry(entry);
+            if (!share) continue;
+            shares.push(share);
+            if (share.diff >= windowDiff - acc) return shares; // clipped here
+            acc += share.diff;
+        }
+        if (entries.length < PPLNS_PIECE) return shares;
+    }
+}

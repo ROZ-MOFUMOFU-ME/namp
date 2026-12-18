@@ -257,7 +257,8 @@ it is fed from a rolling share log rather than the per-round
   block-finding share is pushed — so the window is captured at find time, not at
   payment time.
 - **Payout (`paymentProcessor.ts`, Step 3):** for each `generate`/`immature`
-  round, the snapshot is read (`LRANGE`), parsed, and resolved by
+  round, the snapshot is read (`LRANGE`, 2,000 shares at a time, as far as the
+  window goes), parsed, and resolved by
   `pplnsShareTotals(entries, pplnsN * networkDiff)` into a `{ worker -> windowDiff }`
   map that **replaces** the per-round share hash. The existing proportional loop
   (`percent = roundShares / totalShares`) then distributes the full post-fee
@@ -267,7 +268,8 @@ it is fed from a rolling share log rather than the per-round
   full block reward is always distributed proportionally among the window, so
   there is no solvency impact. A block whose snapshot is empty/missing (e.g.
   found before `pplns` was enabled) falls back to its round shares (prop-like)
-  rather than being kicked.
+  rather than being kicked. A snapshot that Redis does not give out is no reason
+  for that: nothing is paid in that run, and the next one reads it again.
 - **Risk: LOW** (block-based, no float). **Config:** `"paymentMode": "pplns"` +
   `pplns: { n, maxLogLength }`. **Effort: M.**
 

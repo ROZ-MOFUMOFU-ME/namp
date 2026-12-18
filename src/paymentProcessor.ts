@@ -20,9 +20,9 @@ import {
     basePPS as basePPSOf
 } from './ppsLogic.ts';
 import {
-    parsePplnsEntry,
     pplnsShareTotals,
-    pplnsWindowDiff
+    pplnsWindowDiff,
+    readPplnsWindow
 } from './pplnsLogic.ts';
 import {
     avgFeePerBlock,
@@ -2197,53 +2197,44 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
         // networkDiff; an off-by-a-little network difficulty only shifts which
         // shares fall in the window, never the total reward paid (the full block
         // reward is always distributed proportionally among the window).
-        const loadPplnsTotals = function (rounds: any, cb: any) {
-            if (!pplnsWindowActive) return cb(null);
-            const pm = redisClient.multi();
-            pm.hGet(coin + ':stats', 'networkDiff');
-            rounds.forEach(function (r: any) {
-                pm.lRange(coin + ':shares:pplnsRound' + r.height, 0, -1);
-            });
-            startRedisTimer();
-            pm.exec().then(
-                function (res: any) {
-                    endRedisTimer();
-                    const networkDiff = parseFloat(res[0]) || 0;
-                    // windowDiff must be on the same (stratum) scale as the
-                    // shareData.difficulty stored in the window log, i.e. raw
-                    // daemon networkDiff x the algo multiplier — same scaling as
-                    // the PPS basePPS. Without it the window is multiplier-times
-                    // too small on non-sha256 algos (e.g. 65536x on yespower),
-                    // collapsing to just the newest share and paying ~the whole
-                    // block to one miner.
-                    const windowDiff = pplnsWindowDiff(
-                        pplnsWindowN,
-                        networkDiff,
-                        algoMultiplier
-                    );
-                    const byHeight: any = {};
-                    rounds.forEach(function (r: any, i: any) {
-                        const entries = (res[i + 1] || [])
-                            .map(parsePplnsEntry)
-                            .filter(Boolean);
-                        byHeight[r.height] = pplnsShareTotals(
-                            entries,
-                            windowDiff
-                        ).totals;
-                    });
-                    cb(byHeight);
-                },
-                function (error: any) {
-                    endRedisTimer();
-                    logger.error(
-                        logSystem,
-                        logComponent,
-                        'Error loading PPLNS share-log snapshots ' +
-                            JSON.stringify(error && error.message)
-                    );
-                    cb(null);
-                }
+        const loadPplnsTotals = async function (rounds: any) {
+            if (!pplnsWindowActive) return null;
+            const networkDiff =
+                parseFloat(
+                    (await redisClient.hGet(
+                        coin + ':stats',
+                        'networkDiff'
+                    )) as any
+                ) || 0;
+            // windowDiff must be on the same (stratum) scale as the
+            // shareData.difficulty stored in the window log, i.e. raw
+            // daemon networkDiff x the algo multiplier — same scaling as
+            // the PPS basePPS. Without it the window is multiplier-times
+            // too small on non-sha256 algos (e.g. 65536x on yespower),
+            // collapsing to just the newest share and paying ~the whole
+            // block to one miner.
+            const windowDiff = pplnsWindowDiff(
+                pplnsWindowN,
+                networkDiff,
+                algoMultiplier
             );
+            const byHeight: any = {};
+            for (const r of rounds) {
+                const key = coin + ':shares:pplnsRound' + r.height;
+                const shares = await readPplnsWindow(
+                    (start, stop) => redisClient.lRange(key, start, stop),
+                    windowDiff
+                ).catch((error: any) => {
+                    throw new Error(key + ': ' + error.message, {
+                        cause: error
+                    });
+                });
+                byHeight[r.height] = pplnsShareTotals(
+                    shares,
+                    windowDiff
+                ).totals;
+            }
+            return byHeight;
         };
 
         // The Redis commands for what a run has found out, and for the payments
@@ -2954,9 +2945,10 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
 
                             // continue to next step in waterfall (loading the
                             // PPLNS window snapshots first when in pplns mode)
-                            loadPplnsTotals(
-                                rounds,
+                            startRedisTimer();
+                            loadPplnsTotals(rounds).then(
                                 function (pplnsTotals: any) {
+                                    endRedisTimer();
                                     callback(
                                         null,
                                         workers,
@@ -2964,6 +2956,18 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                                         addressAccount,
                                         pplnsTotals
                                     );
+                                },
+                                function (error: any) {
+                                    endRedisTimer();
+                                    // not the round shares instead: they
+                                    // split the block in another way
+                                    logger.error(
+                                        logSystem,
+                                        logComponent,
+                                        'Could not read the PPLNS windows, nothing is done in this run: ' +
+                                            error.message
+                                    );
+                                    callback(true);
                                 }
                             );
                         }

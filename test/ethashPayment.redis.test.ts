@@ -542,9 +542,12 @@ async function seedOneHeight(nonces: string[], window = false) {
     }
     const round = { [`${WALLET_A}.rig1`]: 3, [`${WALLET_B}.rig2`]: 1 };
     if (window)
+        // in small shares: more of them than are read at a time
         await redis.rPush(
             `${COIN}:shares:pplnsRound100`,
-            Object.entries(round).map(([worker, diff]) => `${worker}:${diff}`)
+            Object.entries(round).flatMap(([worker, diff]) =>
+                Array(1024 * diff).fill(`${worker}:${1 / 1024}`)
+            )
         );
     else await redis.hSet(`${COIN}:shares:round100`, round);
 }

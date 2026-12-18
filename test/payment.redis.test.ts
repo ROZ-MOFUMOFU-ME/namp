@@ -588,6 +588,59 @@ const mature = (): Wallet => ({
     },
     chain: { [ROUND]: 'ours' }
 });
+const pplns = { paymentMode: 'pplns', pplns: { n: 2 } };
+test('PPLNS: a block is split by the window of its share log, however long that is', async (t) => {
+    if (!available) return t.skip('no redis');
+    const p = await payments(mature(), ['ours'], pplns);
+    const [a, b, older] = ['a', 'b', 'older'].map((rig) => `${ADDRESS}.${rig}`);
+    await redis.hSet(`${p.coin}:stats`, 'networkDiff', '1500');
+    // newest first: the window is 3000 of these 9000 shares
+    await redis.rPush(`${p.coin}:shares:pplnsRound${ROUND}`, [
+        ...Array(2250).fill(`${a}:1`),
+        ...Array(750).fill(`${b}:1`),
+        ...Array(6000).fill(`${older}:1`)
+    ]);
+    await p.run();
+    assert.deepEqual((await p.books()).confirmed, ['ours']);
+    assert.deepEqual(
+        { ...(await redis.hGetAll(`${p.coin}:balances`)) },
+        { [a]: '37.4997', [b]: '12.4999' }
+    );
+});
+test('PPLNS: while a window cannot be read, nothing is done: the round shares would split the block in another way', async (t) => {
+    if (!available) return t.skip('no redis');
+    const p = await payments(mature(), ['ours'], pplns);
+    const window = `${p.coin}:shares:pplnsRound${ROUND}`;
+    await redis.hSet(`${p.coin}:stats`, 'networkDiff', '1500');
+    await redis.set(window, 'not a list');
+    await p.run();
+    assert.deepEqual(await p.books(), waiting);
+    assert.ok(
+        p.logs.some(
+            (l) =>
+                l.includes('nothing is done in this run') && l.includes(window)
+        )
+    );
+    await redis.del(window);
+    await redis.rPush(window, `${ADDRESS}.a:1`);
+    await p.run();
+    assert.deepEqual(
+        { ...(await redis.hGetAll(`${p.coin}:balances`)) },
+        { [`${ADDRESS}.a`]: '49.9996' }
+    );
+});
+test('PPLNS: a block without a window, as one found before PPLNS was set, is split by its round shares', async (t) => {
+    if (!available) return t.skip('no redis');
+    const p = await payments(mature(), ['ours'], pplns);
+    await redis.hSet(`${p.coin}:stats`, 'networkDiff', '1500');
+    await p.run();
+    assert.deepEqual(await p.books(), {
+        ...books,
+        confirmed: ['ours'],
+        balance: '49.9996'
+    });
+    assert.ok(p.logs.some((l) => l.includes('falling back to round shares')));
+});
 test('the payments that the daemon refuses are tried again, and then they are in the books', async (t) => {
     if (!available) return t.skip('no redis');
     const wallet: Wallet = { ...mature(), paying: 'refuses' };

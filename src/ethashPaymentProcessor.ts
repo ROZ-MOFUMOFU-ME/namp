@@ -12,7 +12,7 @@ import {
     startSending,
     type Sending
 } from './paymentSending.ts';
-import { pplnsPercents, parsePplnsEntry } from './pplnsLogic.ts';
+import { pplnsPercents, readPplnsWindow } from './pplnsLogic.ts';
 import type { Logger } from './logUtil.ts';
 
 /*
@@ -302,16 +302,15 @@ function SetupForPool(
             return finderWorker ? { [finderWorker]: 1 } : {};
         }
         if (paymentMode === 'pplns') {
-            const entries = await redisClient.lRange(
-                `${coin}:shares:pplnsRound${height}`,
-                0,
-                -1
-            );
-            const parsed = entries
-                .map(parsePplnsEntry)
-                .filter(Boolean) as any[];
+            const key = `${coin}:shares:pplnsRound${height}`;
             const windowDiff = pplnsN * blockDifficulty;
-            const percents = pplnsPercents(parsed, windowDiff);
+            const percents = pplnsPercents(
+                await readPplnsWindow(
+                    (start, stop) => redisClient.lRange(key, start, stop),
+                    windowDiff
+                ),
+                windowDiff
+            );
             if (Object.keys(percents).length) return percents;
             // An empty window (fresh pool, missing snapshot) must not burn
             // the block: fall back to the round shares.

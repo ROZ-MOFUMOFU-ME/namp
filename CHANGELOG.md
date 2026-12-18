@@ -106,6 +106,15 @@ generated commit list, this file the summary.
   pays. If you have paid one of them in another way since then, run
   `abandontransaction <txid>` before you upgrade. See
   [When a payment does not go out](docs/guide.md#when-a-payment-does-not-go-out).
+- A PPLNS pool with many blocks waiting pays again. Each payment run read the
+  whole share log of every block that waits, up to 100,000 shares each, in one
+  reply. With 28 blocks these were 143 MB; on a slow line to Redis, a
+  `client-output-buffer-limit` for normal clients (such as `256mb 64mb 60`) cut
+  the connection off before the end, again and again. After 17 times (with
+  Sentinel; at once without) the run split the blocks by the shares of their
+  rounds instead. A run now reads a log only as far as the window goes, 2,000
+  shares at a time, and pays nothing while Redis does not give the logs out.
+  Ethash pools read them in the same way.
 - An entry below 0 in `<coin>:balances` is a debt: it counts against the other
   entries of the same address, which is paid only what it earns beyond it.
   That is how the guide books a payment that went out but is in no books.
