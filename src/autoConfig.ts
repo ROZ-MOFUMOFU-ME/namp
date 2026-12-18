@@ -11,12 +11,13 @@ import type { Logger } from './logUtil.ts';
  * in the config always wins; "auto", or no value at all, asks for this.
  *
  *   coin.blockTime         the chain's average block spacing over its last
- *                          1,000 blocks, read from the pool's first daemon
- *                          (not for PoS/PoW chains: write their PoW spacing)
+ *                          1,000 blocks, read from the first of the pool's
+ *                          daemons that answers (not for PoS/PoW chains: write
+ *                          their PoW spacing)
  *   blockRefreshInterval   Bitcoin-type pools: a fifth of the block time,
  *                          1 to 5 s (Ethash pools keep their own default)
- *   p2p.host, p2p.port     the first daemon's host, and the port that daemon
- *                          listens on
+ *   p2p.host, p2p.port     the first daemon's host, and the port the daemon
+ *                          that was asked listens on
  *   coin.getInfo, coin.noNetworkInfo, coin.noGetnetworkhashps
  *                          set for a daemon without getblockchaininfo,
  *                          getnetworkinfo or getnetworkhashps
@@ -89,6 +90,9 @@ function rpc(
                         reject(new RpcError(method, msg.error));
                     else resolve(msg ? msg.result : undefined);
                 });
+                res.on('close', () =>
+                    reject(new Unreachable(`${method}: the answer broke off`))
+                );
             }
         );
         req.on('timeout', () =>
@@ -175,6 +179,19 @@ async function mixesPoS(daemon: DaemonConfig) {
     }
 }
 
+/** The first daemon that tells its height; without one the last. A single one is not asked. */
+async function firstAnswering(daemons: DaemonConfig[], ethash: boolean) {
+    for (const daemon of daemons.slice(0, -1)) {
+        try {
+            await rpc(daemon, ethash ? 'eth_blockNumber' : 'getblockcount');
+            return daemon;
+        } catch {
+            // the next one
+        }
+    }
+    return daemons[daemons.length - 1];
+}
+
 /** False only when the daemon answers "Method not found". */
 async function hasMethod(daemon: DaemonConfig, method: string) {
     try {
@@ -234,9 +251,13 @@ const COMPAT_FLAGS: Array<[string, string]> = [
 async function resolvePool(name: string, pool: any, logger: Logger) {
     const coin = pool.coin;
     const ethash = isEthashAlgorithm(coin.algorithm);
-    const daemon: DaemonConfig | undefined = Array.isArray(pool.daemons)
-        ? pool.daemons[0]
-        : undefined;
+    const daemons: DaemonConfig[] = Array.isArray(pool.daemons)
+        ? pool.daemons
+        : [];
+    const daemon: DaemonConfig | undefined = await firstAnswering(
+        daemons,
+        ethash
+    );
     const p2p = !ethash && pool.p2p && pool.p2p.enabled ? pool.p2p : undefined;
     const notes: string[] = [];
 
@@ -245,7 +266,7 @@ async function resolvePool(name: string, pool: any, logger: Logger) {
     else delete coin.blockTime;
 
     if (p2p && isAuto(p2p.host) && daemon) {
-        p2p.host = daemon.host ?? '127.0.0.1';
+        p2p.host = daemons[0].host ?? '127.0.0.1';
         notes.push(`p2p host ${p2p.host}`);
     }
 

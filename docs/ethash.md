@@ -42,6 +42,19 @@ gvbc --http --http.addr 127.0.0.1 --http.api eth,net,web3 \
 }
 ```
 
+With two nodes in `daemons` the second stands by for the first, as described in
+[guide.md](guide.md#several-daemons). Start both with `--mine` and the same
+`--miner.etherbase`: a node whose blocks pay another address than the pool's is
+not used, nor is one with another `eth_chainId`. A node that does not know
+`eth_chainId` is told apart by its height alone. A node that answers
+`eth_getWork` without work is given the pool's address with
+`miner_setEtherbase` and `miner_start(0)` when its `miner` API is open, also
+while it stands by, so that it has work when it takes over: list no node whose
+etherbase belongs to anything else. A solution goes to every node, since each
+of them may have made the work, and one that takes it is enough. Payments stay
+with `paymentProcessing.daemon`, or with the first node when that is not set:
+that node needs the key of the pool's address (see below).
+
 `diff` is the share difficulty each miner hashes against. The pool derives the
 share boundary from it and sends that to miners, then decides separately
 whether a share also solved the block.
@@ -165,6 +178,35 @@ Two clocks, because maturity and money are different jobs:
   `minimumPayment` are actually sent. Long intervals here are normal; they
   batch transfers and save fees, and they no longer leave matured blocks
   showing as pending while they wait.
+
+When the node's answer to a transfer is lost, the transfer may have been sent;
+when Redis fails right after a transfer, the books may miss it. In both cases
+the payment process sends no more for that pool (blocks still mature and are
+credited), and the log says `No more payouts`, with the wallet and the amount.
+As with the other pools, that holds only while that payment process runs: first
+turn payments off, as in step 1 of
+[the guide](guide.md#when-the-answer-to-a-payment-is-lost). Start the node that
+sent the transfer again (it does not tell which requests it is still at), and
+wait until it is in sync. Then go back from the first such line to where all
+payouts in `<coin>:payments` are settled, or to its start: the receipt of each
+(`eth_getTransactionReceipt` of its `txid`) has `status` `0x1`, and its block is
+`minConf` blocks deep. For all that is later:
+
+1. Use up the nonces of the transfers that may still be on their way: send 0
+   from the pool's address to itself (`eth_sendTransaction`, after
+   `personal_unlockAccount` when the pool has an `accountPassword`), once for
+   each `No more payouts` line, once for each payout without a receipt, and a
+   few times more (each costs only its fee).
+2. Wait until the last of them is in a block that is `minConf` blocks deep. Then
+   every nonce before its own is used, and no transfer from before can get in
+   any more, when nothing else sends from the pool's address.
+3. Compare the transfers to miners (an explorer that is in sync lists those from
+   the pool's address) with the `txid`s in `<coin>:payments`. One that succeeded
+   (`status` `0x1` in its receipt) and is not there is not in the books: put it
+   in, as in step 4 of the guide. A payout there without a receipt, or with
+   `status` `0x0`, was not paid: take it out, as in that step.
+4. Set `enabled` to `true` again and restart namp, again while no pool is in a
+   payment run. While you cannot tell what was paid, keep payments off.
 
 `blockReward` is the flat per-block subsidy. Chains that step their subsidy
 down over time declare a schedule in the **coin definition** instead, and it

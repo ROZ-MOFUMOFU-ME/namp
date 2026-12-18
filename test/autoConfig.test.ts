@@ -310,6 +310,60 @@ test('a daemon that is not there leaves the defaults and says so', async () => {
     );
 });
 
+test(
+    'a daemon that stops in the middle of its answer is like one that is not there',
+    { timeout: 5000 },
+    async () => {
+        const server = http.createServer((req, res) => {
+            res.writeHead(200, { 'Content-Length': 999 }).write('{"res');
+            setTimeout(() => req.socket.destroy(), 5);
+        });
+        await new Promise<void>((resolve) =>
+            server.listen(0, '127.0.0.1', () => resolve())
+        );
+        server.unref(); // so that a question without an end fails the test
+        const logger = captureLogger();
+        const configs: any = {
+            testcoin: bitcoinPool((server.address() as any).port)
+        };
+        await resolveAutoSettings(configs, logger);
+        server.close();
+        assert.equal(configs.testcoin.coin.blockTime, undefined);
+        assert.ok(logger.lines.some((l) => l.includes('the answer broke off')));
+    }
+);
+
+test('of several daemons the first that tells its height is asked; p2p stays with the first', async () => {
+    const gone = await startDaemon(bitcoinChain(5));
+    await gone.close();
+    const loading = await startDaemon(() => {
+        throw Object.assign(new Error('Loading block index...'), { code: -28 });
+    });
+    const good = await startDaemon(bitcoinChain(7));
+    const spare = await startDaemon(bitcoinChain(9));
+    const logger = captureLogger();
+    const configs: any = { testcoin: bitcoinPool(gone.port) };
+    const [first] = configs.testcoin.daemons;
+    configs.testcoin.daemons = [
+        { ...first, host: 'localhost' },
+        ...[loading, good, spare].map(({ port }) => ({ ...first, port }))
+    ];
+    try {
+        await resolveAutoSettings(configs, logger);
+    } finally {
+        for (const daemon of [loading, good, spare]) await daemon.close();
+    }
+    assert.equal(configs.testcoin.coin.blockTime, 7);
+    assert.deepEqual(configs.testcoin.p2p, {
+        enabled: true,
+        disableTransactions: true,
+        host: 'localhost',
+        port: 9401
+    });
+    assert.deepEqual(spare.calls, []);
+    assert.ok(!logger.lines.some((l) => l.startsWith('warning')));
+});
+
 test('an Ethash pool: measured block time, its own polling default', async () => {
     const daemon = await startDaemon((method, params) => {
         if (method === 'eth_blockNumber') return '0x' + TIP.toString(16);

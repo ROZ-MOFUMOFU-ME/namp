@@ -4,6 +4,7 @@ import net from 'node:net';
 
 import Peer from '../src/peer.ts';
 import { sha256d } from '../src/util.ts';
+import { freePort } from './helpers/freePort.ts';
 
 /*
  * The pool's p2p link to its daemon (src/peer.ts). Until 2026-12-09 a refused
@@ -60,15 +61,6 @@ function startDaemon(port: number, mode: 'handshake' | 'drop') {
     return { ready, stop, accepted: () => accepted };
 }
 
-/** A port nothing listens on (yet). */
-async function freePort(): Promise<number> {
-    const server = net.createServer();
-    await new Promise<void>((resolve) => server.listen(0, HOST, resolve));
-    const { port } = server.address() as net.AddressInfo;
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    return port;
-}
-
 function startPeer(port: number) {
     const events: string[] = [];
     const peer: any = new (Peer as any)({
@@ -104,7 +96,7 @@ const count = (events: string[], name: string) =>
     events.filter((e) => e === name).length;
 
 test('a daemon restart: the peer reconnects once the daemon listens again', async () => {
-    const port = await freePort();
+    const port = await freePort(HOST);
     let daemon = startDaemon(port, 'handshake');
     await daemon.ready;
     const { events } = startPeer(port);
@@ -134,7 +126,7 @@ test('a daemon restart: the peer reconnects once the daemon listens again', asyn
 });
 
 test('a daemon that hangs up before the handshake is tried again, reported once', async () => {
-    const port = await freePort();
+    const port = await freePort(HOST);
     const daemon = startDaemon(port, 'drop');
     await daemon.ready;
     const { events } = startPeer(port);
@@ -145,7 +137,7 @@ test('a daemon that hangs up before the handshake is tried again, reported once'
 });
 
 test('stop() ends the tries', async () => {
-    const port = await freePort();
+    const port = await freePort(HOST);
     const daemon = startDaemon(port, 'drop');
     await daemon.ready;
     const { peer } = startPeer(port);

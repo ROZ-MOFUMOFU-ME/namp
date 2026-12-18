@@ -139,6 +139,16 @@ test('accepts fresh work and ignores a repeat of the same header', () => {
     ];
     assert.equal(jm.processWork(next), true);
     assert.equal(events.newWork.length, 2);
+
+    // An answer that was overtaken by the next one
+    assert.equal(jm.processWork(WORK), false);
+    assert.equal(jm.currentWork.headerHash, next[0]);
+
+    // The pool has gone back to a daemon that still has the work of before
+    assert.equal(jm.processWork(WORK, true), true);
+    assert.equal(jm.currentWork.headerHash, WORK[0]);
+    assert.equal(events.newWork.length, 3);
+    assert.equal(jm.processWork(WORK, true), false, 'it is that already');
 });
 
 test('reports an unusable eth_getWork response instead of throwing', () => {

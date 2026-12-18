@@ -25,6 +25,10 @@ class Pool extends events.EventEmitter {
         this.options = options;
 
         const _this = this;
+        const severalDaemons =
+            Array.isArray(options.daemons) && options.daemons.length > 1;
+        let moves = 0; // how often the pool has gone to another daemon
+        let isFirst = true; // no template has come yet from the one in use
 
         if (!options.address) {
             _this.newAddressOnNewBlock = true;
@@ -57,6 +61,7 @@ class Pool extends events.EventEmitter {
         this.stop = function (callback?: () => void) {
             clearInterval(blockPollingInterval);
             blockPollingInterval = undefined;
+            if (_this.daemon) _this.daemon.stop();
             if (_this.peer) _this.peer.stop();
             const stopStratum = () => {
                 if (_this.stratumServer) _this.stratumServer.stop(callback);
@@ -148,12 +153,22 @@ class Pool extends events.EventEmitter {
             ];
         }
 
+        /**
+         * With several daemons the start goes on after the next good look, with
+         * the one that is in use by then.
+         */
+        function tryAgain(step: any, finishedCallback: any) {
+            if (!severalDaemons) return;
+            _this.daemon.once('height', () => step(finishedCallback));
+        }
+
         function GetFirstJob(finishedCallback: any) {
             GetBlockTemplate(function (error: any, _result: any) {
                 if (error) {
                     emitErrorLog(
                         'Error with getblocktemplate on creating first job, server cannot start'
                     );
+                    tryAgain(GetFirstJob, finishedCallback);
                     return;
                 }
 
@@ -267,6 +282,8 @@ class Pool extends events.EventEmitter {
                     options.coin.getInfo ? 'getinfo' : 'getblockchaininfo',
                     [],
                     function (results: any) {
+                        // it went away between two questions
+                        if (!results[0].response) return;
                         const blockCount = results.sort(function (
                             a: any,
                             b: any
@@ -355,7 +372,21 @@ class Pool extends events.EventEmitter {
                 return;
             }
 
-            _this.peer = new peer(options);
+            // p2p.host is the host of the first daemon; another one is reached
+            // at its own
+            const inUse = _this.daemon.inUse();
+            _this.peer = new peer(
+                inUse.index === 0
+                    ? options
+                    : {
+                          ...options,
+                          p2p: {
+                              ...options.p2p,
+                              host: inUse.host || '127.0.0.1',
+                              port: inUse.p2pPort || options.p2p.port
+                          }
+                      }
+            );
             _this.peer
                 .on('connected', function () {
                     emitLog('p2p connection successful');
@@ -416,9 +447,13 @@ class Pool extends events.EventEmitter {
         }
 
         /*
-    Coin daemons either use submitblock or getblocktemplate for submitting new blocks
+    Coin daemons either use submitblock or getblocktemplate for submitting new blocks.
+    The block goes to every daemon, and counts as soon as one of them has it: a daemon that is
+    down, or slow, or behind must not lose a block that another one took. Each is asked for it,
+    also when its answer was an error: one that was lost may have been a yes. A single daemon is
+    not, and then the callback is not called, as it always was.
      */
-        function SubmitBlock(blockHex: any, callback: any) {
+        function SubmitBlock(blockHex: any, blockHash: any, callback: any) {
             let rpcCommand, rpcArgs;
             if (options.hasSubmitMethod) {
                 rpcCommand = 'submitblock';
@@ -441,54 +476,74 @@ class Pool extends events.EventEmitter {
                 });
             }
 
-            _this.daemon.cmd(rpcCommand, rpcArgs, function (results: any) {
-                for (let i = 0; i < results.length; i++) {
-                    const result = results[i];
-                    if (result.error) {
-                        emitErrorLog(
-                            `rpc error with daemon instance ${
-                                result.instance.index
-                            } when submitting block with ${rpcCommand} ${JSON.stringify(result.error)}`
+            const daemons = _this.daemon.instances;
+            const complain = severalDaemons ? emitWarningLog : emitErrorLog;
+            let open = daemons.length;
+            let accepted = false;
+
+            _this.daemon.cmdTo(
+                daemons,
+                rpcCommand,
+                rpcArgs,
+                function (result: any) {
+                    const { index } = result.instance;
+                    const answer = String(result.response || '').toLowerCase();
+                    // submitblock / getblocktemplate(submit) return null when the
+                    // block is accepted and a BIP22 reason string otherwise (e.g.
+                    // "rejected", "high-hash", "bad-txnmrklroot"). Surface the
+                    // actual reason instead of silently treating any non-"rejected"
+                    // response as a successful submission.
+                    //
+                    // Two of them do not say that the block is bad. "duplicate" (with
+                    // several daemons): it has it already, from another one over p2p.
+                    // "inconclusive": PoW/PoS hybrid daemons (e.g. VIPSTARCOIN)
+                    // return it for a block that was in fact accepted onto the
+                    // chain — the block frequently arrives via p2p before
+                    // submitblock can decide the best chain. Neither is a
+                    // rejection: the block is recorded if the daemon has it, as
+                    // CheckBlockAccepted below finds out with getblock.
+                    const undecided =
+                        (severalDaemons && answer === 'duplicate') ||
+                        answer.includes('inconclusive');
+                    const refused = !!answer && !undecided;
+                    if (result.error || refused) {
+                        complain(
+                            result.error
+                                ? `rpc error with daemon instance ${index} when submitting block with ${rpcCommand} ${JSON.stringify(result.error)}`
+                                : `Daemon instance ${index} rejected a supposedly valid block with ${rpcCommand}: ${JSON.stringify(
+                                      result.response
+                                  )}`
                         );
-                        return;
-                    } else if (result.response) {
-                        // submitblock / getblocktemplate(submit) return null when the
-                        // block is accepted and a BIP22 reason string otherwise (e.g.
-                        // "rejected", "high-hash", "duplicate", "bad-txnmrklroot").
-                        // Surface the actual reason instead of silently treating any
-                        // non-"rejected" response as a successful submission.
-                        //
-                        // Exception: "inconclusive". PoW/PoS hybrid daemons (e.g.
-                        // VIPSTARCOIN) return "inconclusive" for a block that was in
-                        // fact accepted onto the chain — the block frequently arrives
-                        // via p2p before submitblock can decide the best chain. Don't
-                        // treat that as a hard rejection: fall through to the
-                        // authoritative getblock check (CheckBlockAccepted) below,
-                        // which records the block only if it is actually on-chain (so
-                        // genuinely stale candidates are still discarded).
-                        if (
-                            String(result.response)
-                                .toLowerCase()
-                                .includes('inconclusive')
-                        ) {
+                        if (!severalDaemons) return;
+                    } else {
+                        if (undecided)
                             emitLog(
-                                `Daemon instance ${result.instance.index} returned "inconclusive" for ${rpcCommand}; verifying via getblock`
+                                `Daemon instance ${index} returned "${answer}" for ${rpcCommand}; verifying via getblock`
                             );
-                            continue;
-                        }
-                        emitErrorLog(
-                            `Daemon instance ${result.instance.index} rejected a supposedly valid block with ${rpcCommand}: ${JSON.stringify(
-                                result.response
-                            )}`
+                        emitLog(
+                            `Submitted Block using ${rpcCommand} successfully to daemon instance(s)` +
+                                (severalDaemons ? ` ${index}` : '')
                         );
-                        return;
                     }
-                }
-                emitLog(
-                    `Submitted Block using ${rpcCommand} successfully to daemon instance(s)`
-                );
-                callback();
-            });
+                    if (accepted) return;
+                    CheckBlockAccepted(
+                        result.instance,
+                        blockHash,
+                        refused,
+                        function (isAccepted: any, tx: any) {
+                            open--;
+                            if (accepted || (!isAccepted && open > 0)) return;
+                            accepted = isAccepted;
+                            if (!accepted && severalDaemons)
+                                emitErrorLog(
+                                    `No daemon took the block ${blockHash}`
+                                );
+                            callback(accepted, tx);
+                        }
+                    );
+                },
+                true
+            );
         }
 
         function SetupRecipients() {
@@ -587,27 +642,26 @@ class Pool extends events.EventEmitter {
             */
                     if (!isValidBlock) emitShare();
                     else {
-                        SubmitBlock(blockHex, function () {
-                            CheckBlockAccepted(
-                                shareData.blockHash,
-                                function (isAccepted: any, tx: any) {
-                                    isValidBlock = isAccepted;
-                                    shareData.txHash = tx;
-                                    emitShare();
+                        SubmitBlock(
+                            blockHex,
+                            shareData.blockHash,
+                            function (isAccepted: any, tx: any) {
+                                isValidBlock = isAccepted;
+                                shareData.txHash = tx;
+                                emitShare();
 
-                                    GetBlockTemplate(function (
-                                        error: any,
-                                        result: any,
-                                        foundNewBlock: any
-                                    ) {
-                                        if (foundNewBlock)
-                                            emitLog(
-                                                'Block notification via RPC after block submission'
-                                            );
-                                    });
-                                }
-                            );
-                        });
+                                GetBlockTemplate(function (
+                                    error: any,
+                                    result: any,
+                                    foundNewBlock: any
+                                ) {
+                                    if (foundNewBlock)
+                                        emitLog(
+                                            'Block notification via RPC after block submission'
+                                        );
+                                });
+                            }
+                        );
                     }
                 })
                 .on('log', function (severity: any, message: any) {
@@ -639,10 +693,62 @@ class Pool extends events.EventEmitter {
                 daemonConfigs,
                 function (severity: any, message: any) {
                     _this.emit('log', severity, message);
+                },
+                // Of use is a daemon of this coin that gives block templates.
+                // They can be large: once the pool has one from the daemon in
+                // use, one for each new block is enough.
+                async function (ask: any, last: any, instance: any) {
+                    const height = await ask('getblockcount', []);
+                    if (height === last && !isFirst) return height;
+                    const template = await ask(
+                        'getblocktemplate',
+                        GetBlockTemplateParameters()
+                    );
+                    if (!template?.previousblockhash)
+                        throw new Error('it gives no work');
+                    if (last !== undefined) return height;
+                    instance.chain = await ask('getblockhash', [0]);
+                    if (options.address) {
+                        const address = await ask('validateaddress', [
+                            options.address
+                        ]);
+                        if (!address.isvalid)
+                            throw new Error(
+                                'the pool address is not valid there, another coin?'
+                            );
+                    }
+                    return height;
                 }
             );
 
             _this.daemon
+                .on('moved', function () {
+                    moves++;
+                    isFirst = true;
+                    if (_this.peer) {
+                        _this.peer.stop();
+                        SetupPeer();
+                    }
+                })
+                .on('height', function (height: any) {
+                    // a new block that nobody told about: there is no p2p
+                    // connection (yet), and polling is slow or off. Or the
+                    // pool has just moved: the job came from the other daemon,
+                    // and this one may be on another branch
+                    const job = _this.jobManager?.currentJob;
+                    if (!job || (!isFirst && height < job.rpcData.height))
+                        return;
+                    GetBlockTemplate(function (
+                        _error: any,
+                        _result: any,
+                        foundNewBlock: any
+                    ) {
+                        if (foundNewBlock)
+                            emitLog(
+                                'Block notification via RPC, from a look at the daemon'
+                            );
+                    });
+                })
                 .once('online', function () {
                     if (options.address == false) {
                         _this.daemon.cmd(
@@ -728,6 +834,7 @@ class Pool extends events.EventEmitter {
                         emitErrorLog(
                             `Could not start pool, error with init batch RPC call: ${JSON.stringify(error)}`
                         );
+                        tryAgain(DetectCoinData, finishedCallback);
                         return;
                     }
 
@@ -745,6 +852,7 @@ class Pool extends events.EventEmitter {
                             emitErrorLog(
                                 `Could not start pool, error with init RPC ${rpcCall} - ${JSON.stringify(r.error)}`
                             );
+                            tryAgain(DetectCoinData, finishedCallback);
                             return;
                         }
                     }
@@ -1155,20 +1263,34 @@ class Pool extends events.EventEmitter {
         }
 
         function GetBlockTemplate(callback: any) {
+            const asked = moves;
             _this.daemon.cmd(
                 'getblocktemplate',
                 GetBlockTemplateParameters(),
                 function (result: any) {
-                    if (result.error) {
+                    const error =
+                        result.error ||
+                        (result.response?.previousblockhash
+                            ? null
+                            : 'it gives no work');
+                    if (asked !== moves) {
+                        callback(
+                            'late: the pool works with another daemon now'
+                        );
+                    } else if (error) {
                         emitErrorLog(
                             `getblocktemplate call failed for daemon instance ${
                                 result.instance.index
-                            } with error ${JSON.stringify(result.error)}`
+                            } with error ${JSON.stringify(error)}`
                         );
-                        callback(result.error);
+                        callback(error);
                     } else {
                         const processedNewBlock =
-                            _this.jobManager.processTemplate(result.response);
+                            _this.jobManager.processTemplate(
+                                result.response,
+                                isFirst
+                            );
+                        isFirst = false;
                         callback(null, result.response, processedNewBlock);
                         callback = function () {};
                     }
@@ -1177,22 +1299,34 @@ class Pool extends events.EventEmitter {
             );
         }
 
-        function CheckBlockAccepted(blockHash: any, callback: any) {
-            //setTimeout(function(){
-            _this.daemon.cmd('getblock', [blockHash], function (results: any) {
-                const validResults = results.filter(function (result: any) {
-                    return (
-                        result.response && result.response.hash === blockHash
-                    );
-                });
-
-                if (validResults.length >= 1) {
-                    callback(true, validResults[0].response.tx[0]);
-                } else {
-                    callback(false);
-                }
-            });
-            //}, 500);
+        /**
+         * Does the daemon have the block? Also on a side branch, which may win
+         * yet. One that it refused has to be on its chain: it keeps a bad block
+         * too. (An old one also says "rejected" to a block that it has already.)
+         */
+        function CheckBlockAccepted(
+            instance: any,
+            blockHash: any,
+            refused: boolean,
+            callback: any
+        ) {
+            _this.daemon.cmdTo(
+                [instance],
+                'getblock',
+                [blockHash],
+                function (result: any) {
+                    const block = result.response;
+                    if (
+                        block?.hash === blockHash &&
+                        (!refused || block.confirmations > 0)
+                    ) {
+                        callback(true, block.tx[0]);
+                    } else {
+                        callback(false);
+                    }
+                },
+                true
+            );
         }
 
         /**

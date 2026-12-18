@@ -171,8 +171,12 @@ class EthashJobManager extends events.EventEmitter {
 
         this.currentWork = null as EthashWork | null;
 
-        /** Feed a raw eth_getWork response; returns true when the work is new. */
-        this.processWork = function (result: any[]): boolean {
+        /**
+         * Feed a raw eth_getWork response; returns true when the work is new.
+         * isFirst: it is the first of the daemon that the pool works with from
+         * now on; that one may have made a work that is known already.
+         */
+        this.processWork = function (result: any[], isFirst = false): boolean {
             if (!Array.isArray(result) || result.length < 3) {
                 _this.emit(
                     'log',
@@ -185,15 +189,18 @@ class EthashJobManager extends events.EventEmitter {
             const height =
                 blockNumber === undefined ? 0 : Number(BigInt(blockNumber));
 
-            if (works.has(headerHash)) return false;
+            const known = works.get(headerHash);
+            if (known && (!isFirst || known === _this.currentWork))
+                return false;
 
-            const work = {
+            const work = known || {
                 headerHash,
                 seedHash,
                 boundary,
                 height,
                 submissions: new Set<string>()
             };
+            works.delete(headerHash); // to its end
             works.set(headerHash, work);
             while (works.size > maxWorkWindow) {
                 const oldest = works.keys().next().value as string;

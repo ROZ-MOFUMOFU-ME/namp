@@ -7,6 +7,7 @@ import {
     boundMinerDifficulty,
     difficultyOfTarget
 } from '../src/stratum.ts';
+import { freePort } from './helpers/freePort.ts';
 
 /*
  * What the Bitcoin-style stratum server does with requests no real miner
@@ -106,7 +107,7 @@ async function startServer(port: number, authorizeFn?: any) {
 }
 
 test('requests no miner sends get an error reply, and the miner stays connected', async () => {
-    const port = 4800 + (process.pid % 100);
+    const port = await freePort();
     const seen = await startServer(port);
 
     const c = rawClient(port);
@@ -156,7 +157,7 @@ test('requests no miner sends get an error reply, and the miner stays connected'
 });
 
 test('a share has one spelling', async () => {
-    const port = 5100 + (process.pid % 100);
+    const port = await freePort();
     const seen = await startServer(port);
 
     const c = rawClient(port);
@@ -204,7 +205,7 @@ test('a share has one spelling', async () => {
 });
 
 test('a usual login still reads the password options', async () => {
-    const port = 4900 + (process.pid % 100);
+    const port = await freePort();
     const seen = await startServer(port);
 
     const c = rawClient(port);
@@ -263,7 +264,7 @@ test('a difficulty the miner picks never goes below its port', () => {
 });
 
 test('a handler that throws costs its own connection, not the process', async () => {
-    const port = 5000 + (process.pid % 100);
+    const port = await freePort();
     // Stands in for any bug behind a message: an authorizer that throws.
     const seen = await startServer(
         port,

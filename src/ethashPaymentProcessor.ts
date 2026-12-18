@@ -1,4 +1,4 @@
-import daemonModule from './daemon.ts';
+import daemonModule, { mayBeDone } from './daemon.ts';
 import {
     createRedisClient,
     execCommands,
@@ -37,6 +37,9 @@ const UNCLE_DEPTH = 7;
  * pre-v1.1.0 wei value sitting in a field that now holds coins.
  */
 const LEGACY_WEI_THRESHOLD = 1e12;
+
+/** A number as Redis reads it, too: not '1x' (parseFloat), ' 1' or '0b1'. */
+const DECIMAL = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i;
 
 /**
  * Reward for a block at a given height, in wei.
@@ -491,24 +494,35 @@ function SetupForPool(
         payoutErrors: 0
     };
 
+    // Sent or not, nobody knows; or sent, and the books may miss it.
+    let payoutLost = false;
+
     async function processPayouts() {
+        if (payoutLost) return;
         const balances = await redisClient.hGetAll(`${coin}:balances`);
         // Rigs share one wallet: aggregate "0xwallet.rig" entries per wallet.
         // Balances are stored in coins (the portal-wide unit); the transfer
         // amount is computed back in wei so nothing is lost in the send.
+        // An entry below 0 is a debt: a payout that was booked by hand
+        // (docs/ethash.md, "Block maturity and payouts"). It counts against
+        // the other entries of the wallet, which is paid what is left.
         const byWallet: Record<
             string,
             { total: bigint; workers: Record<string, number> }
         > = {};
         for (const worker of Object.keys(balances)) {
-            const wallet = worker.split('.')[0];
-            if (!/^0x[0-9a-fA-F]{40}$/.test(wallet)) continue;
-            const coins = parseFloat(balances[worker] || '0');
-            if (!(coins > 0)) continue;
+            // one wallet, however its rigs spell it (0xAbC… or 0xabc…)
+            const wallet = worker.split('.')[0].toLowerCase();
+            if (!/^0x[0-9a-f]{40}$/.test(wallet)) continue;
+            const coins = DECIMAL.test(balances[worker])
+                ? Number(balances[worker])
+                : NaN;
+            if (coins === 0) continue;
             // Balances before v1.1.0 were stored in wei in this same field.
             // Paying one out as coins would try to send 1e18 times too much —
-            // refuse and say so rather than hammering the daemon forever.
-            if (coins > LEGACY_WEI_THRESHOLD) {
+            // refuse and say so rather than hammering the daemon forever. The
+            // same for one that is no number: Redis could not subtract from it.
+            if (!Number.isFinite(coins) || coins > LEGACY_WEI_THRESHOLD) {
                 cycle.payoutErrors++;
                 logger.error(
                     logSystem,
@@ -564,6 +578,18 @@ function SetupForPool(
                 ]);
             } catch (e: any) {
                 cycle.payoutErrors++;
+                if (mayBeDone(e)) {
+                    payoutLost = true;
+                    logger.error(
+                        logSystem,
+                        logComponent,
+                        `The answer to the payout of ${weiToCoins(total)} ${poolOptions.coin.symbol} ` +
+                            `to ${wallet} is lost (${e?.message || JSON.stringify(e)}), and it may have been sent. ` +
+                            'No more payouts, to prevent double ones: see docs/ethash.md, ' +
+                            '"Block maturity and payouts", before the pool is started again.'
+                    );
+                    return;
+                }
                 logger.error(
                     logSystem,
                     logComponent,
@@ -574,31 +600,37 @@ function SetupForPool(
 
             const paidCoins = weiToCoins(total);
             const now = Date.now();
+            const books: Array<Array<string | number>> = [];
             for (const worker of Object.keys(workers)) {
                 // Subtract what was paid rather than zeroing: a credit that
                 // landed between reading the balance and sending must survive.
-                await redisClient.hIncrByFloat(
+                books.push([
+                    'HINCRBYFLOAT',
                     `${coin}:balances`,
                     worker,
                     -workers[worker]
-                );
+                ]);
                 // Lifetime paid per worker — what the UI's "paid" column and
                 // the worker stats page read.
-                await redisClient.hIncrByFloat(
+                books.push([
+                    'HINCRBYFLOAT',
                     `${coin}:payouts`,
                     worker,
                     workers[worker]
-                );
+                ]);
             }
             // Pool-wide total, shown next to the found blocks.
-            await redisClient.hIncrByFloat(
+            books.push([
+                'HINCRBYFLOAT',
                 `${coin}:stats`,
                 'totalPaid',
                 paidCoins
-            );
-            await redisClient.zAdd(`${coin}:payments`, {
-                score: now,
-                value: JSON.stringify({
+            ]);
+            books.push([
+                'ZADD',
+                `${coin}:payments`,
+                now,
+                JSON.stringify({
                     time: now,
                     txid,
                     paid: paidCoins,
@@ -607,7 +639,23 @@ function SetupForPool(
                     amounts: { [wallet]: paidCoins },
                     address: wallet
                 })
-            });
+            ]);
+            // All or nothing: a payout is in the books when its record is.
+            try {
+                await execCommands(redisClient, books);
+            } catch (e: any) {
+                cycle.payoutErrors++;
+                payoutLost = true;
+                logger.error(
+                    logSystem,
+                    logComponent,
+                    `Paid ${paidCoins} ${poolOptions.coin.symbol} to ${wallet} (${txid}), ` +
+                        `but the books may miss it (${e?.message || e}). ` +
+                        'No more payouts, to prevent double ones: see docs/ethash.md, ' +
+                        '"Block maturity and payouts", before the pool is started again.'
+                );
+                return;
+            }
             cycle.paid++;
             logger.special(
                 logSystem,
@@ -698,6 +746,7 @@ function SetupForPool(
             } finally {
                 paying = false;
             }
+            logger.debug(logSystem, logComponent, 'Finished interval');
         }
         if (!stopped) {
             timer = setTimeout(payoutCycle, intervalSecs * 1000);

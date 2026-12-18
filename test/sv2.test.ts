@@ -16,6 +16,7 @@ import {
     encodePublicKey,
     decodePublicKey
 } from '../src/sv2/keys.ts';
+import { freePort } from './helpers/freePort.ts';
 import {
     HOST,
     POOL_ADDRESS,
@@ -150,8 +151,6 @@ function mine(
     throw new Error('no nonce found');
 }
 
-const base = 3700 + Math.floor(process.pid % 100);
-
 test('target arithmetic: difficulty <-> target round-trips and matches the share check', () => {
     for (const d of [0.001, 1, 8, 2048, 262144, 1e9]) {
         const t = targetForDifficulty(d, 1n);
@@ -172,7 +171,7 @@ test('target arithmetic: difficulty <-> target round-trips and matches the share
 });
 
 test('standard channel: jobs, shares, a block, and the error codes', async () => {
-    const port = base;
+    const port = await freePort();
     const { pool, state, shares } = await startPool(port);
     const client = await connect(port);
 
@@ -393,7 +392,7 @@ test('standard channel: jobs, shares, a block, and the error codes', async () =>
 });
 
 test('extended channel: the proxy builds the coinbase and the merkle root itself', async () => {
-    const port = base + 1;
+    const port = await freePort();
     const { state } = await startPool(port, {
         // two transactions so the merkle path is non-trivial
         options: {},
@@ -491,7 +490,7 @@ test('extended channel: the proxy builds the coinbase and the merkle root itself
 });
 
 test('setup and authorization: refused flags, unknown users, bad certificates', async () => {
-    const port = base + 2;
+    const port = await freePort();
     await startPool(port, { coin: { version_mask: undefined } });
 
     // without version_mask the pool requires a fixed version and says so
@@ -579,8 +578,8 @@ test('setup and authorization: refused flags, unknown users, bad certificates', 
 });
 
 test('a V1 port and a V2 port on one pool: the V1 server leaves the V2 port alone', async () => {
-    const v1 = base + 3;
-    const v2 = base + 4;
+    const v1 = await freePort();
+    const v2 = await freePort();
     const { pool } = await startPool(v2, { ports: { [v1]: { diff: 0.001 } } });
     assert.deepEqual(pool.sv2Server.ports, [String(v2)]);
     // the V1 stratum server answers JSON on its port; the V2 port answers nothing readable
@@ -604,8 +603,8 @@ test('a V1 port and a V2 port on one pool: the V1 server leaves the V2 port alon
 });
 
 test('a paused pool turns miners away on V1 and V2 ports and drops the connected ones until it resumes', async () => {
-    const v1 = base + 5;
-    const v2 = base + 6;
+    const v1 = await freePort();
+    const v2 = await freePort();
     // Paused before the servers open, as the pool worker leaves it until
     // Redis has taken a write.
     const { pool } = await startPool(v2, {

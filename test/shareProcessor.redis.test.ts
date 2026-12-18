@@ -600,13 +600,24 @@ test('a block found while Redis is away waits in a file and is recorded when Red
     await link.cut();
     await until(() => !processor.connection.isReady);
 
+    const waits = t.mock.method(fs, 'fsyncSync');
+    const flushes = t.mock.method(fs, 'fsync', (_fd: number, done: any) =>
+        done(new Error('EIO'))
+    );
+    const warnings = t.mock.method(silentLogger, 'warning');
     processor.handleShare(
         true,
         true,
         shareOf({ blockHash: 'bh'.repeat(16), txHash: 'tx'.repeat(16) })
     );
-    assert.equal(journalFiles().length, 1, 'the block is on disk at once');
+    assert.equal(journalFiles().length, 1, 'the block is in a file at once');
+    assert.equal(waits.mock.callCount(), 0, 'no miner waits for the disk');
+    await until(() => flushes.mock.callCount() === 1);
     await new Promise((resolve) => setTimeout(resolve, 100));
+    const warned = warnings.mock.calls.filter((call: any) =>
+        call.arguments.at(-1).includes('power cut: EIO')
+    );
+    assert.equal(warned.length, 1);
     assert.equal(await redis.exists(`${COIN}:blocksPending`), 0);
 
     await link.open();
@@ -617,6 +628,74 @@ test('a block found while Redis is away waits in a file and is recorded when Red
         '16'
     );
     assert.equal(await redis.hGet(`${COIN}:stats`, 'validBlocks'), '1');
+});
+
+test('a block whose file does not reach the disk is worth a word, unless the file is gone', async (t) => {
+    if (!available) return t.skip(`no Redis on ${HOST}:${PORT}`);
+
+    const processor = makeProcessor();
+    await until(() => processor.isRecording());
+    const warnings = t.mock.method(silentLogger, 'warning');
+    let code = '';
+    const opens = t.mock.method(
+        fs,
+        'open',
+        (_file: string, _flags: string, done: any) =>
+            done(Object.assign(new Error(code), { code }))
+    );
+    const said = () =>
+        warnings.mock.calls.filter((call: any) =>
+            call.arguments.at(-1).includes('power cut')
+        ).length;
+
+    code = 'EMFILE';
+    processor.handleShare(true, true, shareOf({ blockHash: 'b1'.repeat(16) }));
+    assert.deepEqual([opens.mock.callCount(), said()], [1, 1]);
+    code = 'ENOENT';
+    processor.handleShare(true, true, shareOf({ blockHash: 'b2'.repeat(16) }));
+    assert.deepEqual([opens.mock.callCount(), said()], [2, 1]);
+    await until(() => journalFiles().length === 0);
+});
+
+test('a block file that a power cut left half written is told once, and stays', async (t) => {
+    if (!available) return t.skip(`no Redis on ${HOST}:${PORT}`);
+
+    const errors = t.mock.method(silentLogger, 'error');
+    const minutesAgo = (Date.now() - 2 * 60 * 1000) / 1000;
+    // The processors of the other tests are still there, and look into theirs.
+    const own = fs.mkdtempSync(path.join(journalDir, 'own-'));
+    const leave = (name: string, content: string) => {
+        const file = path.join(own, name);
+        fs.writeFileSync(file, content);
+        fs.utimesSync(file, minutesAgo, minutesAgo);
+        return file;
+    };
+    const halves = [
+        leave(`${COIN}-1-a.json`, ''),
+        leave(`${COIN}-2-b.json`, `{"coin":"${COIN}","hei`)
+    ];
+    const whole = leave(
+        `${COIN}-3-c.json`,
+        JSON.stringify({
+            coin: COIN,
+            height: 3,
+            blockHash: 'c3'.repeat(16),
+            commands: [['sadd', `${COIN}:blocksPending`, 'c3']]
+        })
+    );
+    makeProcessor(undefined, {}, { checkIntervalMs: 20, journalDir: own });
+    await until(() => !fs.existsSync(whole));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.deepEqual(await redis.sMembers(`${COIN}:blocksPending`), ['c3']);
+    for (const file of halves) {
+        assert.ok(fs.existsSync(file));
+        assert.equal(
+            errors.mock.calls.filter((call: any) =>
+                call.arguments.at(-1).startsWith(`${file} is cut short`)
+            ).length,
+            1
+        );
+    }
 });
 
 test('a block left in a file by a pool process that stopped is recorded by the next one, once', async (t) => {

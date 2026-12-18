@@ -52,7 +52,7 @@
             "_comment_analytics": "GA4: set googleAnalyticsId to a G-XXXXXXXXXX id. Custom tags via scripts: [ { \"src\": \"https://plausible.io/js/script.js\", \"defer\": true, \"attributes\": { \"data-domain\": \"example.com\" } } ]",
             "analytics": { "googleAnalyticsId": "", "scripts": [] }
         },
-        "stats": { "updateInterval": 300, "historicalRetention": 28800, "hashrateWindow": 600 },
+        "stats": { "updateInterval": 30, "historicalRetention": 28800, "hashrateWindow": 600 },
         "adminCenter": { "enabled": false, "password": "password" },
         "tlsOptions": { "enabled": false, "cert": "", "key": "" }
     },

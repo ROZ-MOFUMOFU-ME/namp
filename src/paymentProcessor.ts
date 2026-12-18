@@ -26,7 +26,7 @@ import setupEthashPayments from './ethashPaymentProcessor.ts';
 import { isEthashAlgorithm } from './algoProperties.ts';
 import { createCoinAmounts, roundTo } from './statsUtil.ts';
 import async from 'async';
-import daemonModule from './daemon.ts';
+import daemonModule, { mayBeDone } from './daemon.ts';
 import * as StratumUtil from './util.ts';
 import algos from './algoProperties.ts';
 import type { Logger } from './logUtil.ts';
@@ -54,47 +54,35 @@ export default function (logger: Logger) {
             enabledPools.push(coin);
     });
 
-    async.filter(
-        enabledPools,
-        function (coin: any, callback: any) {
-            // Ethash chains pay the etherbase directly, so their maturity and
-            // payout model is chain-side; route them to the ethash processor.
-            const setup = isEthashAlgorithm(poolConfigs[coin].coin.algorithm)
-                ? setupEthashPayments
-                : SetupForPool;
-            setup(logger, poolConfigs[coin], function (setupResults: any) {
-                callback(null, setupResults);
-            });
-        },
-        function (err: any, results: any) {
-            results.forEach(function (coin: any) {
-                const poolOptions = poolConfigs[coin];
-                const processingConfig = poolOptions.paymentProcessing;
-                const logSystem = 'Payments';
-                const logComponent = coin;
-
-                // Ethash pools may omit the dedicated payment daemon and
-                // fall back to the pool's own; announce whichever is in use.
-                const paymentDaemon =
-                    processingConfig.daemon ||
-                    (poolOptions.daemons && poolOptions.daemons[0]) ||
-                    {};
-                logger.debug(
-                    logSystem,
-                    logComponent,
-                    'Payment processing setup with daemon (' +
-                        (paymentDaemon.user || '') +
-                        '@' +
-                        paymentDaemon.host +
-                        ':' +
-                        paymentDaemon.port +
-                        ') and redis (' +
-                        describeRedis(poolOptions.redis) +
-                        ')'
-                );
-            });
-        }
-    );
+    enabledPools.forEach(function (coin: any) {
+        const poolOptions = poolConfigs[coin];
+        // Ethash chains pay the etherbase directly, so their maturity and
+        // payout model is chain-side; route them to the ethash processor.
+        const setup = isEthashAlgorithm(poolOptions.coin.algorithm)
+            ? setupEthashPayments
+            : SetupForPool;
+        setup(logger, poolOptions, function () {
+            // Ethash pools may omit the dedicated payment daemon and
+            // fall back to the pool's own; announce whichever is in use.
+            const paymentDaemon =
+                poolOptions.paymentProcessing.daemon ||
+                (poolOptions.daemons && poolOptions.daemons[0]) ||
+                {};
+            logger.debug(
+                'Payments',
+                coin,
+                'Payment processing setup with daemon (' +
+                    (paymentDaemon.user || '') +
+                    '@' +
+                    paymentDaemon.host +
+                    ':' +
+                    paymentDaemon.port +
+                    ') and redis (' +
+                    describeRedis(poolOptions.redis) +
+                    ')'
+            );
+        });
+    });
 }
 
 function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
@@ -503,6 +491,8 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                     !!err &&
                     (err.code === -32601 ||
                         /method not found/i.test(err.message || ''));
+                // away, or still loading: asked again with the next try
+                if (err && !methodMissing) return callback();
                 addressInfoCmd = methodMissing
                     ? 'validateaddress'
                     : 'getaddressinfo';
@@ -642,7 +632,8 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
 
     function asyncComplete(err: any) {
         if (err) {
-            setupFinished(false);
+            // the daemon may be away, or still loading: again, until it is there
+            setTimeout(setup, 60000);
             return;
         }
         if (paymentInterval) {
@@ -658,21 +649,24 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
         setupFinished(true);
     }
 
-    resolveAddressInfoCmd(function () {
-        if (requireShielding === true) {
-            async.parallel(
-                [
-                    validateAddress,
-                    validateTAddress,
-                    validateZAddress,
-                    getBalance
-                ],
-                asyncComplete
-            );
-        } else {
-            async.parallel([validateAddress, getBalance], asyncComplete);
-        }
-    });
+    function setup() {
+        resolveAddressInfoCmd(function () {
+            if (requireShielding === true) {
+                async.parallel(
+                    [
+                        validateAddress,
+                        validateTAddress,
+                        validateZAddress,
+                        getBalance
+                    ],
+                    asyncComplete
+                );
+            } else {
+                async.parallel([validateAddress, getBalance], asyncComplete);
+            }
+        });
+    }
+    setup();
 
     //get t_address coinbalance
     function listUnspent(
@@ -699,7 +693,6 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                         ' ' +
                         JSON.stringify(result[0].error)
                 );
-                callback = function () {};
                 callback(true);
             } else {
                 let tBalance = parseFloat(0 as any);
@@ -752,7 +745,6 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                         ' ' +
                         JSON.stringify(result[0].error)
                 );
-                callback = function () {};
                 callback(true);
             } else {
                 let zBalance = parseFloat(0 as any);
@@ -1923,6 +1915,15 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
         return count > 1;
     }
 
+    // "Orphan" and "not found" are final only when the daemon is far past that
+    // height. It may have started again just now and not have come there yet
+    // (the block was taken by another daemon of the pool, or after a crash its
+    // wallet is ahead of its chain), or follow another branch for some blocks.
+    // Before that, no block of this height is mature anyway.
+    function isFinal(round: any, daemonHeight: any) {
+        return daemonHeight - round.height >= 100;
+    }
+
     /* Deal with numbers in smallest possible units (satoshis) as much as possible. This greatly helps with accuracy
        when rounding and whatnot. When we are storing numbers for only humans to see, store in whole coin units. */
 
@@ -2082,6 +2083,8 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                                     ) {
                                         return ['getblock', [r.blockHash]];
                                     });
+                                    // how far the daemon has come
+                                    rpcDupCheck.unshift(['getblockcount', []]);
                                     startRPCTimer();
                                     daemon.batchCmd(
                                         rpcDupCheck,
@@ -2094,8 +2097,11 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                                                     'Error with duplicate block check rpc call getblock ' +
                                                         JSON.stringify(error)
                                                 );
+                                                callback(true);
                                                 return;
                                             }
+                                            const daemonHeight =
+                                                blocks.shift().result;
                                             // look for the invalid duplicate block
                                             const validBlocks: any = {}; // hashtable for unique look up
                                             const invalidBlocks: any = []; // array for redis work
@@ -2103,6 +2109,13 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                                                 block: any,
                                                 i: any
                                             ) {
+                                                if (
+                                                    !isFinal(
+                                                        dups[i],
+                                                        daemonHeight
+                                                    )
+                                                )
+                                                    return;
                                                 if (block && block.result) {
                                                     // invalid duplicate submit blocks have negative confirmations
                                                     if (
@@ -2281,6 +2294,16 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                     const batchRPCcommand = rounds.map(function (r: any) {
                         return ['gettransaction', [r.txHash]];
                     });
+                    // which block its chain has at the height of each of them
+                    rounds.forEach(function (r: any) {
+                        batchRPCcommand.push([
+                            'getblockhash',
+                            [parseInt(r.height)]
+                        ]);
+                    });
+                    // how far the daemon has come: first, so that it is not
+                    // ahead of the answers
+                    batchRPCcommand.unshift(['getblockcount', []]);
                     // get account address (not implemented at this time)
                     batchRPCcommand.push(['getaccount', [poolOptions.address]]);
 
@@ -2299,6 +2322,11 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                                 callback(true);
                                 return;
                             }
+                            const daemonHeight = txDetails.shift().result;
+                            const chain = txDetails.splice(
+                                rounds.length,
+                                rounds.length
+                            );
 
                             let addressAccount = '';
 
@@ -2410,10 +2438,28 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
 
                             // only pay max blocks at a time
                             let payingBlocks = 0;
-                            rounds = rounds.filter(function (r: any) {
+                            rounds = rounds.filter(function (r: any, i: any) {
                                 switch (r.category) {
                                     case 'orphan':
                                     case 'kicked':
+                                        // it stays pending until then, and as
+                                        // long as the chain has it
+                                        if (
+                                            !isFinal(r, daemonHeight) ||
+                                            chain[i].error
+                                        )
+                                            return false;
+                                        if (chain[i].result === r.blockHash) {
+                                            logger.error(
+                                                logSystem,
+                                                logComponent,
+                                                'Block ' +
+                                                    r.height +
+                                                    ' is on the chain, but the wallet does not know its reward: ' +
+                                                    r.txHash
+                                            );
+                                            return false;
+                                        }
                                         r.canDeleteShares = canDeleteShares(r);
                                     case 'immature':
                                         return true;
@@ -3247,6 +3293,16 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                 ) {
                     let tries = 0;
                     const trySend = function (withholdPercent: any) {
+                        // What an entry gives its address: its balance and its
+                        // reward, less what is withheld for the fee. A debt
+                        // (below 0) counts whole.
+                        const toSendOf = (worker: any) =>
+                            Math.round(
+                                Math.min(worker.balance, 0) +
+                                    (Math.max(worker.balance, 0) +
+                                        worker.reward) *
+                                        (1 - withholdPercent)
+                            );
                         const addressAmounts: any = {};
                         const balanceAmounts: any = {};
                         const shareAmounts: any = {};
@@ -3265,32 +3321,25 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                             worker.balance = worker.balance || 0;
                             worker.reward = worker.reward || 0;
                             // get miner payout totals
-                            const toSendSatoshis = Math.round(
-                                (worker.balance + worker.reward) *
-                                    (1 - withholdPercent)
-                            );
+                            const toSendSatoshis = toSendOf(worker);
                             const address = (worker.address = (
                                 worker.address ||
                                 getProperAddress(w.split('.')[0])
                             ).trim());
-                            if (
-                                minerTotals[address] != null &&
-                                minerTotals[address] > 0
-                            ) {
-                                minerTotals[address] += toSendSatoshis;
-                            } else {
-                                minerTotals[address] = toSendSatoshis;
-                            }
+                            // An entry below 0 is a debt: a payment that was
+                            // booked by hand (docs/guide.md, "When the answer
+                            // to a payment is lost"). It counts against the
+                            // other entries of the address, here and in the
+                            // amount.
+                            minerTotals[address] =
+                                (minerTotals[address] || 0) + toSendSatoshis;
                         }
                         // now process each workers balance, and pay the miner
                         for (const w in workers) {
                             const worker = workers[w];
                             worker.balance = worker.balance || 0;
                             worker.reward = worker.reward || 0;
-                            const toSendSatoshis = Math.round(
-                                (worker.balance + worker.reward) *
-                                    (1 - withholdPercent)
-                            );
+                            const toSendSatoshis = toSendOf(worker);
                             const address = (worker.address = (
                                 worker.address ||
                                 getProperAddress(w.split('.')[0])
@@ -3303,16 +3352,9 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                                 worker.balanceChange =
                                     Math.min(worker.balance, toSendSatoshis) *
                                     -1;
-                                if (
-                                    addressAmounts[address] != null &&
-                                    addressAmounts[address] > 0
-                                ) {
-                                    addressAmounts[address] = coinsRound(
-                                        addressAmounts[address] + worker.sent
-                                    );
-                                } else {
-                                    addressAmounts[address] = worker.sent;
-                                }
+                                addressAmounts[address] = coinsRound(
+                                    (addressAmounts[address] || 0) + worker.sent
+                                );
                             } else {
                                 // add to balance, not enough minerals
                                 worker.sent = 0;
@@ -3377,6 +3419,27 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                             'sendmany',
                             ['', addressAmounts, minConfPayout],
                             function (result: any) {
+                                if (mayBeDone(result.error)) {
+                                    clearTimeout(paymentInterval);
+                                    disablePeymentProcessing = true;
+                                    logger.warning(
+                                        logSystem,
+                                        logComponent,
+                                        rpccallTracking
+                                    );
+                                    logger.error(
+                                        logSystem,
+                                        logComponent,
+                                        'The answer to sendmany is lost (' +
+                                            (result.error.message ||
+                                                JSON.stringify(result.error)) +
+                                            '), and the payments may have been sent. ' +
+                                            'Disabling payment processing to prevent double payouts: ' +
+                                            'look into the wallet before the pool is started again.'
+                                    );
+                                    callback(true);
+                                    return;
+                                }
                                 // check for failed payments, there are many reasons
                                 if (result.error && result.error.code === -6) {
                                     // check if it is because we don't have enough funds
@@ -3603,8 +3666,9 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                                 satoshisToCoins(worker.balanceChange)
                             ]);
                         }
-                        // update payouts
-                        if ((worker.sent || 0) > 0) {
+                        // update payouts (a debt takes off what was booked
+                        // by hand for the payment that made it)
+                        if ((worker.sent || 0) !== 0) {
                             workerPayoutsCommand.push([
                                 'hincrbyfloat',
                                 coin + ':payouts',

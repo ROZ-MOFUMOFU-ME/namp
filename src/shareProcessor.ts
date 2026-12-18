@@ -303,11 +303,35 @@ export default function (
                 .replace(/[^\w.-]/g, '_') + '.json';
         const file = path.join(journalDir, name);
         // Written whole, then renamed, so a reader never sees half a file.
-        fs.writeFileSync(file + '.tmp', JSON.stringify(record) + '\n', {
-            flush: true
-        });
+        fs.writeFileSync(file + '.tmp', JSON.stringify(record) + '\n');
         fs.renameSync(file + '.tmp', file);
+        toDisk(file);
         return file;
+    }
+
+    /*
+     * The file outlives this process as it is; to outlive a power cut it has to
+     * reach the disk. Nothing waits for that: a busy disk takes seconds, and the
+     * miners of this process would get no answer and no new job meanwhile.
+     */
+    function toDisk(file: string) {
+        function report(err: NodeJS.ErrnoException | null) {
+            // ENOENT: Redis has the block by now, and the file is gone
+            if (err && err.code !== 'ENOENT')
+                logger.warning(
+                    logSystem,
+                    logComponent,
+                    logSubCat,
+                    `${file} may not outlive a power cut: ${err.message}`
+                );
+        }
+        fs.open(file, 'r+', function (err, fd) {
+            if (err) return report(err);
+            fs.fsync(fd, function (err) {
+                report(err);
+                fs.close(fd, function () {});
+            });
+        });
     }
 
     /** As text; half a surrogate pair would not pass the script's decoder. */
@@ -452,8 +476,19 @@ export default function (
                 if (Date.now() - fs.statSync(file).mtimeMs < RETRY_AFTER_MS)
                     continue;
                 record = JSON.parse(fs.readFileSync(file, 'utf8'));
-            } catch {
-                continue; // removed meanwhile by another process
+            } catch (err: any) {
+                // Another process has removed it meanwhile, or a power cut came
+                // before the disk had all of it: worth a word, once.
+                if (err instanceof SyntaxError) {
+                    retrying.add(file);
+                    logger.error(
+                        logSystem,
+                        logComponent,
+                        logSubCat,
+                        `${file} is cut short: see whether Redis has the block that it is named after, then remove it`
+                    );
+                }
+                continue;
             }
             if (record.coin !== coin) continue;
             retrying.add(file);

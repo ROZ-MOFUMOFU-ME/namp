@@ -9,6 +9,7 @@ import {
     encodeSecretKey,
     encodePublicKey
 } from '../src/sv2/keys.ts';
+import { freePort } from './helpers/freePort.ts';
 import {
     HOST,
     POOL_ADDRESS,
@@ -44,7 +45,7 @@ test(
         const daemon = await startMockDaemon(state);
         cleanup.push(() => daemon.close());
         const daemonPort = (daemon.address() as net.AddressInfo).port;
-        const port = 3800 + Math.floor(process.pid % 100);
+        const port = await freePort();
         const pool: any = createPool(
             {
                 coin: {

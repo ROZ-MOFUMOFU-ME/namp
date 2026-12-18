@@ -4,6 +4,7 @@ import net from 'node:net';
 
 import { createPool } from '../src/pool.ts';
 import * as util from '../src/util.ts';
+import { freePort } from './helpers/freePort.ts';
 import {
     HOST,
     POOL_ADDRESS,
@@ -105,7 +106,7 @@ test('mines a block end to end against a mock daemon', async () => {
     cleanup.push(() => daemon.close());
     const daemonPort = (daemon.address() as net.AddressInfo).port;
 
-    const stratumPort = 3400 + Math.floor(process.pid % 100);
+    const stratumPort = await freePort();
     const pool: any = createPool(
         {
             coin: {
@@ -338,7 +339,7 @@ test('starts against a VIPSTARCOIN-shaped daemon and serves qtum jobs', async ()
     cleanup.push(() => daemon.close());
     const daemonPort = (daemon.address() as net.AddressInfo).port;
 
-    const stratumPort = 3500 + Math.floor(process.pid % 100);
+    const stratumPort = await freePort();
     const pool: any = createPool(
         {
             coin: {
@@ -493,8 +494,9 @@ test('answers the BIP 310 extensions: version rolling and suggested difficulty',
         assert.equal(client.difficulty, want);
     };
 
-    const base = 3600 + Math.floor(process.pid % 100);
-    const asic = await startPool(base, { version_mask: '1fffe000' });
+    const asic = await startPool(await freePort(), {
+        version_mask: '1fffe000'
+    });
 
     // Every requested extension is answered; the granted mask is the
     // intersection of the pool's and the miner's.
@@ -549,7 +551,7 @@ test('answers the BIP 310 extensions: version rolling and suggested difficulty',
     assert.equal(asic.difficulty, 0.001);
 
     // A coin without a mask declines version rolling instead of staying silent.
-    const plain = await startPool(base + 1, {});
+    const plain = await startPool(await freePort(), {});
     const declined = await plain.call('mining.configure', [
         ['version-rolling'],
         { 'version-rolling.mask': '1fffe000' }
@@ -591,7 +593,7 @@ test('polls getblocktemplate every blockRefreshInterval and stops with the pool'
     cleanup.push(() => daemon.close());
     const daemonPort = (daemon.address() as net.AddressInfo).port;
 
-    const port = 3700 + Math.floor(process.pid % 100);
+    const port = await freePort();
     const pool: any = createPool(
         {
             coin: {
@@ -699,7 +701,7 @@ test('a rebroadcast without a template tries again after the same wait', async (
     cleanup.push(() => daemon.close());
     const daemonPort = (daemon.address() as net.AddressInfo).port;
 
-    const port = 3800 + Math.floor(process.pid % 100);
+    const port = await freePort();
     const pool: any = createPool(
         {
             coin: {

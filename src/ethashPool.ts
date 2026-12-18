@@ -19,6 +19,11 @@ import { getReadableHashRateString } from './util.ts';
  *   eth_getWork    -> [headerHash, seedHash, boundary, blockNumber]
  *   eth_submitWork <- [nonce, headerHash, mixHash] -> true when accepted
  *
+ * With two or more daemons one gives the work and the others stand by
+ * (daemon.ts). A solution goes to all of them: a node takes only solutions of
+ * work that it has made itself, but nodes that mine to one address usually
+ * make the same.
+ *
  * Emits:
  *   started()                     once the daemon answered its first work
  *   newWork(work)                 the daemon moved to a new header
@@ -56,6 +61,9 @@ class EthashPool extends events.EventEmitter {
         let pollTimer: any = null;
         let stopped = false;
         let paused = false; // see pause()
+        let moves = 0; // how often the pool has gone to another daemon
+        let isFirst = true; // no work has come yet from the one in use
+        const engaged = new Set<any>(); // see lookAt()
 
         this.options = options;
         this.authorizeFn = authorizeFn;
@@ -74,15 +82,69 @@ class EthashPool extends events.EventEmitter {
             options.daemons,
             function (severity: string, message: string) {
                 _this.emit('log', severity, message);
-            }
+            },
+            lookAt
         );
+        this.daemon.on('moved', () => {
+            moves++;
+            isFirst = true;
+            pollWork();
+        });
+
+        /**
+         * Of use is a daemon (of several) that has work, and whose blocks pay
+         * the pool's address. Resolves to the height of the work.
+         */
+        async function lookAt(ask: any, last: any, instance: any) {
+            let work: any;
+            try {
+                work = await ask('eth_getWork', []);
+            } catch (error: any) {
+                // without a code it was the link, not a word of the daemon
+                if (error.code === undefined) engaged.delete(instance);
+                // it answers, but prepares no work: engageSealing() for this
+                // one, once; the work comes with one of the next looks
+                else if (!engaged.has(instance)) {
+                    engaged.add(instance);
+                    engageSealing(() => {}, instance);
+                }
+                throw error;
+            }
+            engaged.delete(instance);
+            if (!Array.isArray(work) || work.length < 3)
+                throw new Error('its answer to eth_getWork is no work');
+            if (last === undefined)
+                instance.chain = await ask('eth_chainId', []).catch(
+                    (error: any) => {
+                        // an old one does not know the question
+                        if (error.code !== -32601) throw error;
+                    }
+                );
+            if (options.address) {
+                const etherbase = String(await ask('eth_coinbase', []));
+                if (etherbase.toLowerCase() !== options.address.toLowerCase())
+                    throw new Error(
+                        `its blocks pay ${etherbase}, not the pool address ${options.address}`
+                    );
+            }
+            // old ones give the work without its height
+            return work[3] === undefined
+                ? Number(await ask('eth_blockNumber', [])) + 1
+                : Number(work[3]);
+        }
 
         /** Ask the daemon for work; feeds the job manager and returns freshness. */
         function pollWork(callback?: (isNew: boolean) => void) {
+            const asked = moves;
             _this.daemon.cmd(
                 'eth_getWork',
                 [],
                 function (result: any) {
+                    // too late: the pool works with another daemon now
+                    if (asked !== moves) {
+                        callback?.(false);
+                        return;
+                    }
                     if (result.error) {
                         emitErrorLog(
                             `eth_getWork failed: ${describe(result.error)}`
@@ -90,7 +152,14 @@ class EthashPool extends events.EventEmitter {
                         callback?.(false);
                         return;
                     }
-                    const isNew = _this.jobManager.processWork(result.response);
+                    const isNew = _this.jobManager.processWork(
+                        result.response,
+                        isFirst
+                    );
+                    // until the pool has the work of this one
+                    isFirst &&=
+                        _this.jobManager.currentWork?.headerHash !==
+                        result.response?.[0];
                     callback?.(isNew);
                 },
                 true
@@ -99,27 +168,31 @@ class EthashPool extends events.EventEmitter {
         this.pollWork = pollWork;
 
         /**
-         * Hand a solved share to the daemon. eth_submitWork answers with a plain
-         * boolean; anything else (or an RPC error) counts as a rejection so a bad
-         * block is never recorded as found.
+         * Hand a solved share to the daemon (to all of them). eth_submitWork
+         * answers with a plain boolean; anything else (or an RPC error) counts as
+         * a rejection so a bad block is never recorded as found.
          */
         this.submitWork = function (
             share: { nonce: string; headerHash: string; mixHash: string },
             callback: (accepted: boolean) => void
         ) {
-            _this.daemon.cmd(
+            const daemons = _this.daemon.instances;
+            let open = daemons.length;
+            let accepted = false;
+            _this.daemon.cmdTo(
+                daemons,
                 'eth_submitWork',
                 [share.nonce, share.headerHash, share.mixHash],
                 function (result: any) {
+                    if (accepted) return;
                     if (result.error) {
                         emitErrorLog(
                             `eth_submitWork failed: ${describe(result.error)}`
                         );
-                        callback(false);
-                        return;
                     }
-                    const accepted = result.response === true;
-                    if (!accepted) {
+                    accepted = !result.error && result.response === true;
+                    if (!accepted && --open > 0) return;
+                    if (!accepted && !result.error) {
                         emitErrorLog(
                             `Block rejected by the daemon at height ${
                                 _this.jobManager.currentWork?.height
@@ -257,9 +330,9 @@ class EthashPool extends events.EventEmitter {
                 )
             );
             server.on('share', function (submission: any, respond: any) {
-                _this.processShare(submission, function (outcome: any) {
-                    respond(!outcome.error, outcome.error);
-                });
+                // at once, also when it solves a block and a daemon takes its time
+                const { error } = _this.processShare(submission);
+                respond(!error, error);
             });
 
             _this.on('newWork', (work: any) => server.broadcastWork(work));
@@ -310,9 +383,13 @@ class EthashPool extends events.EventEmitter {
          * work without the node competing for it. Needs "miner" in --http.api;
          * degrades to the flag guidance below when it is not exposed.
          */
-        function engageSealing(callback: (engaged: boolean) => void) {
+        function engageSealing(
+            callback: (engaged: boolean) => void,
+            instance = _this.daemon.inUse()
+        ) {
             if (!options.address) return callback(false);
-            _this.daemon.cmd(
+            _this.daemon.cmdTo(
+                [instance],
                 'miner_setEtherbase',
                 [options.address],
                 function (result: any) {
@@ -322,7 +399,8 @@ class EthashPool extends events.EventEmitter {
                         );
                         return callback(false);
                     }
-                    _this.daemon.cmd(
+                    _this.daemon.cmdTo(
+                        [instance],
                         'miner_start',
                         [0],
                         function (startResult: any) {
@@ -332,11 +410,9 @@ class EthashPool extends events.EventEmitter {
                                     `(etherbase ${options.address}, 0 local threads)`
                             );
                             callback(true);
-                        },
-                        true
+                        }
                     );
-                },
-                true
+                }
             );
         }
 
@@ -473,6 +549,7 @@ class EthashPool extends events.EventEmitter {
             // No Bitcoin-style liveness probe here: daemon.init()'s check calls
             // getnetworkinfo, which geth-family nodes do not implement. For an
             // Ethash chain the first eth_getWork answer *is* the proof of life.
+            // (With several daemons init() starts the looks at them instead.)
             _this.daemon.on('error', (message: any) =>
                 emitErrorLog(describe(message))
             );
@@ -480,14 +557,16 @@ class EthashPool extends events.EventEmitter {
             let attempts = 0;
             let sealingTried = false;
             const tryStart = function () {
+                if (stopped) return;
                 pollWork(function () {
+                    if (stopped) return;
                     if (!_this.jobManager.currentWork) {
                         if (!sealingTried) {
                             sealingTried = true;
                             engageSealing(() => setTimeout(tryStart, 1000));
                             return;
                         }
-                        if (++attempts >= 5) {
+                        if (++attempts === 5) {
                             emitErrorLog(
                                 'Could not get work from the daemon(s). geth-family ' +
                                     'nodes only prepare sealing work while the miner ' +
@@ -497,7 +576,8 @@ class EthashPool extends events.EventEmitter {
                                     'the node with --mine --miner.threads=0 ' +
                                     '--miner.etherbase <address>.'
                             );
-                            return;
+                            // of several another one may still take over
+                            if (options.daemons.length === 1) return;
                         }
                         setTimeout(tryStart, 1000);
                         return;
@@ -523,12 +603,16 @@ class EthashPool extends events.EventEmitter {
                     });
                 });
             };
-            tryStart();
+            if (options.daemons.length > 1) {
+                _this.daemon.once('online', tryStart);
+                _this.daemon.init();
+            } else tryStart();
         };
 
         /** Stop polling and close the stratum server. */
         this.stop = function (callback?: () => void) {
             stopped = true;
+            _this.daemon.stop();
             if (pollTimer) clearInterval(pollTimer);
             pollTimer = null;
             if (_this.stratumServer) _this.stratumServer.stop(callback);

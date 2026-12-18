@@ -55,6 +55,8 @@ interface ChainState {
     sent: any[];
     unlockCalls: any[];
     unlockAccepts: boolean;
+    /** What becomes of the answer to eth_sendTransaction. */
+    payout?: 'refused' | 'broken off' | 'not JSON';
 }
 
 function startMockGeth(state: ChainState): Promise<http.Server> {
@@ -88,7 +90,17 @@ function startMockGeth(state: ChainState): Promise<http.Server> {
                     break;
                 case 'eth_sendTransaction':
                     state.sent.push(call.params[0]);
-                    result = '0x' + 'dd'.repeat(32);
+                    if (state.payout === 'not JSON')
+                        return void res.writeHead(503).end('<html>');
+                    if (state.payout === 'broken off') {
+                        res.writeHead(200, { 'Content-Length': 999 }).write(
+                            '{'
+                        );
+                        return void setTimeout(() => req.socket.destroy(), 5);
+                    }
+                    if (state.payout)
+                        error = { code: -32000, message: 'insufficient funds' };
+                    else result = '0x' + 'dd'.repeat(32);
                     break;
                 default:
                     error = { code: -32601, message: 'Method not found' };
@@ -109,7 +121,8 @@ const cleanup: Array<() => Promise<void> | void> = [];
 async function makeProcessor(
     state: ChainState,
     config: any = {},
-    rewardRecipients: any = undefined
+    rewardRecipients: any = undefined,
+    { redisPort = PORT, logger = silentLogger } = {}
 ) {
     const daemon = await startMockGeth(state);
     cleanup.push(() => {
@@ -120,12 +133,12 @@ async function makeProcessor(
     // setupFinished fires synchronously, so capture the verdict in a flag.
     let setupOk: boolean | null = null;
     const processor: any = setupEthashPayments(
-        silentLogger,
+        logger,
         {
             coin: { name: COIN, symbol: 'VBC', algorithm: 'ethash' },
             address: POOL_ADDRESS,
             rewardRecipients,
-            redis: { host: HOST, port: PORT },
+            redis: { host: HOST, port: redisPort },
             daemons: [
                 { host: '127.0.0.1', port: daemonPort, user: '', password: '' }
             ],
@@ -453,6 +466,50 @@ test('payouts aggregate rigs per wallet and zero the paid balances', async (t) =
     assert.match(record.txid, /^0xdd/);
 });
 
+test('a payout that was booked by hand is a debt: the wallet is paid what it earns beyond it', async (t) => {
+    if (!available) return t.skip('no redis');
+    const state: ChainState = {
+        height: 200,
+        blocks: {},
+        uncles: {},
+        receipts: {},
+        sent: [],
+        unlockCalls: [],
+        unlockAccepts: true
+    };
+    const processor = await makeProcessor(state);
+    await redis.hSet(`${COIN}:balances`, `${WALLET_A}.rig1`, '0.9');
+    // as in docs/guide.md, and for A as an explorer may spell it
+    const spelled = '0x' + 'BB'.repeat(20);
+    for (const wallet of [spelled, WALLET_B])
+        await redis
+            .multi()
+            .hIncrByFloat(`${COIN}:balances`, wallet, -0.6)
+            .hIncrByFloat(`${COIN}:payouts`, wallet, 0.6)
+            .hIncrByFloat(`${COIN}:stats`, 'totalPaid', 0.6)
+            .exec();
+
+    await processor.runOnce();
+    assert.equal(state.sent.length, 0, '0.3 is below the minimum of 0.5');
+
+    await redis.hIncrByFloat(`${COIN}:balances`, `${WALLET_A}.rig1`, 0.4);
+    await processor.runOnce();
+    assert.equal(state.sent.length, 1);
+    assert.equal(state.sent[0].to, WALLET_A);
+    assert.equal(BigInt(state.sent[0].value), 7n * 10n ** 17n);
+    assert.deepEqual(
+        { ...(await redis.hGetAll(`${COIN}:balances`)) },
+        { [spelled]: '0', [`${WALLET_A}.rig1`]: '0', [WALLET_B]: '-0.6' }
+    );
+    assert.deepEqual(
+        { ...(await redis.hGetAll(`${COIN}:payouts`)) },
+        { [spelled]: '0', [`${WALLET_A}.rig1`]: '1.3', [WALLET_B]: '0.6' }
+    );
+    assert.equal(Number(await redis.hGet(`${COIN}:stats`, 'totalPaid')), 1.9);
+    const [record] = await redis.zRange(`${COIN}:payments`, 0, -1);
+    assert.equal(JSON.parse(record).paid, 0.7);
+});
+
 test('a failed unlock keeps every balance and sends nothing', async (t) => {
     if (!available) return t.skip('no redis');
     const state: ChainState = {
@@ -486,6 +543,139 @@ test('a failed unlock keeps every balance and sends nothing', async (t) => {
         'nothing recorded as paid'
     );
 });
+
+async function twoPayouts(payout: ChainState['payout']) {
+    const state: ChainState = {
+        height: 200,
+        blocks: {},
+        uncles: {},
+        receipts: {},
+        sent: [],
+        unlockCalls: [],
+        unlockAccepts: true,
+        payout
+    };
+    const processor = await makeProcessor(state);
+    await redis.hSet(`${COIN}:balances`, `${WALLET_A}.rig1`, '1');
+    await redis.hSet(`${COIN}:balances`, `${WALLET_B}.rig1`, '2');
+    await processor.runOnce();
+    assert.deepEqual(
+        { ...(await redis.hGetAll(`${COIN}:balances`)) },
+        { [`${WALLET_A}.rig1`]: '1', [`${WALLET_B}.rig1`]: '2' }
+    );
+    assert.equal(await redis.exists(`${COIN}:payouts`), 0);
+    state.payout = undefined; // the node is well again
+    await processor.runOnce();
+    return state.sent;
+}
+
+test('a payout that the node refuses holds up no other one, and is tried again', async (t) => {
+    if (!available) return t.skip('no redis');
+    const sent = await twoPayouts('refused');
+    assert.equal(sent.length, 4);
+    assert.equal(await redis.zCard(`${COIN}:payments`), 2);
+});
+for (const payout of ['broken off', 'not JSON'] as const) {
+    test(`a payout whose answer is ${payout} may have been sent: no more payouts`, async (t) => {
+        if (!available) return t.skip('no redis');
+        const sent = await twoPayouts(payout);
+        assert.equal(sent.length, 1);
+        assert.equal(await redis.zCard(`${COIN}:payments`), 0);
+    });
+}
+
+for (const written of [false, true])
+    test(`a payout is not made again when Redis breaks off ${written ? 'after' : 'before'} its books are written`, async (t) => {
+        if (!available) return t.skip('no redis');
+        // A way to Redis that breaks off once: at the first EXEC, or at the
+        // answer to it, the first array (or error) that comes after it.
+        let breaks = true;
+        const sockets: net.Socket[] = [];
+        const way = net.createServer((near) => {
+            const far = net.connect(PORT, HOST);
+            const end = () => [near, far].forEach((one) => one.destroy());
+            let asked = '';
+            let kept: string | undefined;
+            sockets.push(near, far);
+            for (const one of [near, far])
+                one.on('error', end).on('close', end);
+            near.on('data', (data) => {
+                asked += data;
+                if (breaks && asked.includes('EXEC')) {
+                    breaks = false;
+                    if (!written) return end();
+                    kept = '';
+                }
+                far.write(data);
+            });
+            far.on('data', (data) => {
+                if (kept === undefined) return near.write(data);
+                kept += data;
+                if (/(^|\n)[*-]/.test(kept)) end();
+            });
+        });
+        await new Promise<void>((resolve) =>
+            way.listen(0, '127.0.0.1', resolve)
+        );
+        cleanup.push(() => {
+            sockets.forEach((socket) => socket.destroy());
+            way.close();
+        });
+        const state: ChainState = {
+            height: 200,
+            blocks: {},
+            uncles: {},
+            receipts: {},
+            sent: [],
+            unlockCalls: [],
+            unlockAccepts: true
+        };
+        const errors: string[] = [];
+        const processor = await makeProcessor(state, {}, undefined, {
+            redisPort: (way.address() as net.AddressInfo).port,
+            logger: {
+                ...silentLogger,
+                error: (...args: any[]) => errors.push(args.join(' '))
+            }
+        });
+        const rigs = [`${WALLET_A}.rig1`, `${WALLET_A}.rig2`];
+        for (const rig of rigs) await redis.hSet(`${COIN}:balances`, rig, '1');
+
+        await processor.runOnce();
+        assert.equal(breaks, false);
+        await redis.hIncrByFloat(`${COIN}:balances`, rigs[0], 1);
+        await processor.runOnce();
+        assert.equal(state.sent.length, 1);
+        assert.ok(
+            errors.some(
+                (line) =>
+                    line.includes('0xdddd') && line.includes('No more payouts')
+            ),
+            errors.join('\n')
+        );
+        // all of the books or nothing
+        assert.deepEqual(
+            {
+                balances: { ...(await redis.hGetAll(`${COIN}:balances`)) },
+                payouts: { ...(await redis.hGetAll(`${COIN}:payouts`)) },
+                total: await redis.hGet(`${COIN}:stats`, 'totalPaid'),
+                payments: await redis.zCard(`${COIN}:payments`)
+            },
+            written
+                ? {
+                      balances: { [rigs[0]]: '1', [rigs[1]]: '0' },
+                      payouts: { [rigs[0]]: '1', [rigs[1]]: '1' },
+                      total: '2',
+                      payments: 1
+                  }
+                : {
+                      balances: { [rigs[0]]: '2', [rigs[1]]: '1' },
+                      payouts: {},
+                      total: null,
+                      payments: 0
+                  }
+        );
+    });
 
 test('the reward schedule steps down by height, per the chain consensus', () => {
     // VirBiCoin's calcBlockReward: 8 VBC, minus 1 every 2,100,000 blocks from
@@ -608,7 +798,7 @@ test('pplns mode pays the snapshotted window, newest first with clipping', async
     );
 });
 
-test('a pre-1.1.0 wei balance is refused, not paid out', async (t) => {
+test('a pre-1.1.0 wei balance is refused, not paid out, and so is one that is no number', async (t) => {
     if (!available) return t.skip('no redis');
     const state: ChainState = {
         height: 200,
@@ -627,10 +817,27 @@ test('a pre-1.1.0 wei balance is refused, not paid out', async (t) => {
         `${WALLET_A}.rig1`,
         '242000000000000000000'
     );
+    for (const [i, balance] of [
+        '1x',
+        ' 1',
+        '0b1',
+        '-Infinity',
+        '1e400'
+    ].entries())
+        await redis.hSet(
+            `${COIN}:balances`,
+            '0x' + String(i).repeat(40),
+            balance
+        );
+    await redis.hSet(`${COIN}:balances`, WALLET_B, '7e-1');
 
     await processor.runOnce();
 
-    assert.equal(state.sent.length, 0, 'nothing is sent for a wei balance');
+    assert.deepEqual(
+        state.sent.map(({ to, value }) => [to, BigInt(value)]),
+        [[WALLET_B, 7n * 10n ** 17n]],
+        'only the good balance is paid'
+    );
     assert.equal(
         await redis.hGet(`${COIN}:balances`, `${WALLET_A}.rig1`),
         '242000000000000000000',

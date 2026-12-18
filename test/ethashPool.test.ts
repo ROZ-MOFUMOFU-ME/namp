@@ -5,6 +5,8 @@ import { createRequire } from 'node:module';
 import net from 'node:net';
 
 import { createEthashPool } from '../src/ethashPool.ts';
+import { freePort } from './helpers/freePort.ts';
+import { until } from './helpers/mockNetwork.ts';
 
 const native = createRequire(import.meta.url)('../native/index.cjs');
 
@@ -32,13 +34,15 @@ interface MockState {
     work: any[];
     submitAccepts: boolean;
     sawContentType: string[];
+    /** To wait for before an answer to eth_submitWork. */
+    hold?: Promise<void>;
 }
 
 function startMockDaemon(state: MockState): Promise<http.Server> {
     const server = http.createServer((req, res) => {
         let body = '';
         req.on('data', (c) => (body += c));
-        req.on('end', () => {
+        req.on('end', async () => {
             state.sawContentType.push(String(req.headers['content-type']));
             if (req.headers['content-type'] !== 'application/json') {
                 res.writeHead(415);
@@ -53,6 +57,7 @@ function startMockDaemon(state: MockState): Promise<http.Server> {
             if (call.method === 'eth_getWork') result = state.work;
             else if (call.method === 'eth_submitWork') {
                 state.submitted.push(call.params);
+                await state.hold;
                 result = state.submitAccepts;
             } else if (call.method === 'eth_blockNumber') result = '0x1';
             res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -365,7 +370,7 @@ test('serves miners the eth-proxy dialect end to end', async () => {
         submitAccepts: true,
         sawContentType: []
     };
-    const stratumPort = 3600 + (process.pid % 100);
+    const stratumPort = await freePort();
     // A realistic pool difficulty: below 1 the boundary clamps to the whole
     // 256-bit space and every submission would pass.
     const pool = await startPool(state, {}, { [stratumPort]: { diff: 4e9 } });
@@ -420,7 +425,7 @@ test('pushes new work to connected miners when the daemon moves on', async () =>
         submitAccepts: true,
         sawContentType: []
     };
-    const stratumPort = 3700 + (process.pid % 100);
+    const stratumPort = await freePort();
     const pool = await startPool(state, {}, { [stratumPort]: { diff: 1 } });
 
     const miner = new EthProxyClient(stratumPort);
@@ -450,7 +455,7 @@ test('accepts a genuine DAG-derived share through the stratum port', async () =>
         submitAccepts: true,
         sawContentType: []
     };
-    const stratumPort = 3800 + (process.pid % 100);
+    const stratumPort = await freePort();
     const pool = await startPool(state, {}, { [stratumPort]: { diff: 1 } });
 
     const miner = new EthProxyClient(stratumPort);
@@ -477,7 +482,12 @@ test('accepts a genuine DAG-derived share through the stratum port', async () =>
     assert.ok(solved, 'a share must be findable at difficulty 1');
 
     const shares: any[] = [];
-    pool.on('share', (data: any) => shares.push(data));
+    pool.on('share', (data: any, isBlock: any) =>
+        shares.push({ ...data, isBlock })
+    );
+    // The loose boundary makes it a block too, and the daemon takes its time.
+    let goOn = () => {};
+    state.hold = new Promise<void>((resolve) => (goOn = resolve));
 
     const verdict = await miner.call('eth_submitWork', [
         solved!.nonce,
@@ -486,11 +496,14 @@ test('accepts a genuine DAG-derived share through the stratum port', async () =>
     ]);
 
     assert.equal(verdict.result, true, 'a real share must be accepted');
+    assert.equal(shares.length, 0, 'the miner does not wait for the daemon');
+    goOn();
+    await until('the share', () => shares.length);
+    assert.equal(shares[0].isBlock, true);
     // The rig name comes from the login's top-level worker field, never from
     // params[1] (the password) — lolMiner rigs were credited as "wallet.x"
     // until this was read correctly.
     assert.equal(shares[0].worker, '0xwallet.rig1');
-    // The loose boundary makes it a block too, so the pool relayed it.
     assert.equal(
         state.submitted.length,
         1,
@@ -509,7 +522,7 @@ test('varDiff retargets a miner and the next push carries the new boundary', asy
         submitAccepts: true,
         sawContentType: []
     };
-    const stratumPort = 3900 + (process.pid % 100);
+    const stratumPort = await freePort();
     const pool = await startPool(
         state,
         {},
@@ -564,7 +577,7 @@ test('a port above the network difficulty hands miners the network boundary', as
         submitAccepts: true,
         sawContentType: []
     };
-    const stratumPort = 4100 + (process.pid % 100);
+    const stratumPort = await freePort();
     const pool = await startPool(
         state,
         {},
@@ -614,7 +627,7 @@ test('banning drops a miner that spams invalid shares and blocks reconnects', as
         submitAccepts: true,
         sawContentType: []
     };
-    const stratumPort = 4000 + (process.pid % 100);
+    const stratumPort = await freePort();
     const pool = await startPool(
         state,
         {},
@@ -683,7 +696,7 @@ test('a paused pool turns miners away and drops the connected ones until it resu
         submitAccepts: true,
         sawContentType: []
     };
-    const stratumPort = 4400 + (process.pid % 100);
+    const stratumPort = await freePort();
     const login = {
         id: 1,
         method: 'eth_submitLogin',

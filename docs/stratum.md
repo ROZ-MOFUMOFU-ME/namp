@@ -3,7 +3,7 @@
 The protocol modules in [`src/`](../src/) — `pool`, `stratum`, `jobManager`,
 `blockTemplate`, `transactions`, `daemon`, `peer`, `varDiff`, and the
 Stratum V2 server under `sv2/` — are the Bitcoin-family mining engine: one
-`Pool` per coin that polls the daemons, builds jobs, serves stratum ports
+`Pool` per coin that polls the daemon, builds jobs, serves stratum ports
 (V1 and V2) and validates shares. The portal
 (`poolWorker.ts`) drives it; this page documents what it does and the
 protocol it speaks. (This text began life as the node-stratum-pool README;
@@ -11,8 +11,9 @@ the Ethash engine is described in [ethash.md](ethash.md).)
 
 ## What the engine does
 
-- Daemon RPC with batching, redundancy across several daemons and
-  sync-progress reporting while a daemon is still catching up
+- Daemon RPC with batching, other daemons that stand by for the first
+  ([guide.md](guide.md#several-daemons)) and sync-progress reporting while a
+  daemon is still catching up
 - `getblocktemplate` → job manager → block template, coinbase and merkle
   construction (segwit witness commitments, PoW/PoS coinbases,
   transaction messages, Sapling/Koto roots, qtum-style headers)

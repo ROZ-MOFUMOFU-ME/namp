@@ -1,0 +1,643 @@
+import test, { after, before } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { createRequire } from 'node:module';
+import type net from 'node:net';
+
+import { ADDRESS, HOST, until, within } from './helpers/mockNetwork.ts';
+
+/*
+ * When a found block is given up (Bitcoin-type payments). Another daemon of
+ * the pool may have taken it: the payment daemon then does not know it until
+ * it has come that far, or is on another branch for a while. And what happens
+ * when the payment daemon stops in the middle of it all.
+ *
+ * Real Redis on REDIS_TEST_PORT (default 6399, skipped when absent); the
+ * wallet is a mock.
+ */
+
+const PORT = Number(process.env.REDIS_TEST_PORT || 6399);
+const REDIS_HOST = process.env.REDIS_TEST_HOST || '127.0.0.1';
+const INTERVAL = 31;
+const ROUND = 1000; // the height of the found block
+const MINER = `${ADDRESS}.rig`;
+// the keys of this run only: another run may use the same Redis at the same time
+const RUN = `paytest_${process.pid}_${Date.now().toString(36)}`;
+
+// The processor has no stop(), and runs every 30 s or more: here a test starts
+// each run, and so the next try to set it up, a minute after one that failed.
+// Its other timers, and its connections to Redis, are ended after the tests.
+const real = { setTimeout, setInterval };
+const timers = new Set<ReturnType<typeof setTimeout>>();
+let nextRun: (() => void) | undefined;
+let nextTry: (() => void) | undefined;
+Object.assign(globalThis, {
+    setTimeout: (fn: any, ms?: number, ...rest: any[]) => {
+        if (ms === INTERVAL * 1000) nextRun = fn;
+        else if (ms === 60000) nextTry = fn;
+        else {
+            const timer = (real.setTimeout as any)(fn, ms, ...rest);
+            timers.add(timer);
+            return timer;
+        }
+    },
+    setInterval: (...args: any[]) => {
+        const timer = (real.setInterval as any)(...args);
+        timers.add(timer);
+        return timer;
+    }
+});
+// This file runs before the processor is loaded, so that its clients are
+// made here and can be closed.
+const redisModule = createRequire(import.meta.url)('redis');
+const { createClient } = redisModule;
+const clients: any[] = [];
+redisModule.createClient = (...args: any[]) => {
+    const client = createClient(...args);
+    clients.push(client);
+    return client;
+};
+const { default: setupPayments } = await import('../src/paymentProcessor.ts');
+const wallets: http.Server[] = [];
+
+let redis: any;
+let available = false;
+before(async () => {
+    redis = createClient({
+        socket: { host: REDIS_HOST, port: PORT, reconnectStrategy: false }
+    });
+    redis.on('error', () => {});
+    await redis.connect().then(
+        () => (available = true),
+        () => {}
+    );
+});
+after(async () => {
+    // Each part on its own, and none for ever: one that fails or hangs leaves
+    // the others to do, and the first error is told at the end.
+    const parts: Array<[string, () => unknown, 'by steps'?]> = [
+        [
+            'the globals',
+            () => {
+                Object.assign(globalThis, real);
+                redisModule.createClient = createClient;
+            }
+        ],
+        ['the timers', () => timers.forEach((timer) => clearTimeout(timer))],
+        ...clients.map((client, i): [string, () => unknown] => [
+            `connection ${i} of the processor`,
+            () => client.isOpen && client.destroy()
+        ]),
+        ...wallets.map((wallet, i): [string, () => unknown] => [
+            `wallet ${i}`,
+            () =>
+                new Promise<void>((resolve) => {
+                    wallet.closeAllConnections();
+                    wallet.close(() => resolve());
+                })
+        ]),
+        [
+            'the keys of this run',
+            async () => {
+                if (!available) return;
+                // SCAN, which does not block Redis, a step at a time: each
+                // step has its limit, and a DEL that fails is tried once more
+                // and then told at the end, after the other pages. A Redis
+                // that grows all the time could keep SCAN going for ever: it
+                // has a minute in all.
+                const end = Date.now() + 60_000;
+                const failed: unknown[] = [];
+                let cursor = '0';
+                for (;;) {
+                    if (Date.now() > end)
+                        throw new Error('SCAN did not end in a minute');
+                    const page = await within<{
+                        cursor: unknown;
+                        keys: string[];
+                    }>(
+                        'a step of SCAN',
+                        redis.scan(cursor, { MATCH: `${RUN}_*`, COUNT: 1000 })
+                    );
+                    cursor = String(page.cursor);
+                    if (page.keys.length)
+                        await within('DEL', redis.del(page.keys))
+                            .catch(() =>
+                                within('DEL again', redis.del(page.keys))
+                            )
+                            .catch((error) => failed.push(error));
+                    if (cursor === '0') break;
+                }
+                if (failed.length) throw failed[0];
+            },
+            'by steps'
+        ],
+        ['our connection', () => redis.isOpen && redis.destroy()]
+    ];
+    const failed: unknown[] = [];
+    for (const [what, part, limit] of parts)
+        await (
+            limit === 'by steps'
+                ? Promise.resolve().then(part)
+                : within(what, Promise.resolve().then(part))
+        ).catch((error) => failed.push(error));
+    if (failed.length) throw failed[0];
+});
+
+interface Wallet {
+    height: number;
+    /** The wallet's word on the coinbase transactions it knows. */
+    transactions: Record<string, { category: string; confirmations: number }>;
+    /** The blocks of its chain, by height. */
+    chain: Record<number, string>;
+    /** Methods that fail, as they all do while it starts. */
+    fails?: string[];
+    down?: boolean;
+    /** The questions it got while it was down, request by request. */
+    dropped?: string[][];
+    /** How it stops in the middle of the next questions. */
+    stops?: 'says so in HTML' | 'breaks off';
+    /** The payments it was asked for, and what it makes of the next one. */
+    payments?: any[];
+    paying?: 'refuses' | 'short of funds once' | Wallet['stops'];
+    /** As before 0.17: the wallet fields are in validateaddress. */
+    old?: boolean;
+}
+
+function startWallet(wallet: Wallet) {
+    const answer = (method: string, [param]: any[]): any => {
+        if (wallet.fails?.includes(method))
+            return { code: -28, message: 'Loading wallet...' };
+        switch (method) {
+            case 'listunspent':
+                return [{ address: ADDRESS, amount: 500 }];
+            case 'getaddressinfo':
+                if (wallet.old) break;
+                return { ismine: true };
+            case 'validateaddress':
+                return { isvalid: true, ...(wallet.old && { ismine: true }) };
+            case 'getblockcount':
+                return wallet.height;
+            case 'getblockhash':
+                return param > wallet.height
+                    ? { code: -8, message: 'Block height out of range' }
+                    : (wallet.chain[param] ?? 'someone else');
+            case 'getblock':
+                return Object.values(wallet.chain).includes(param)
+                    ? { hash: param, height: ROUND, confirmations: 1 }
+                    : { code: -5, message: 'Block not found' };
+            case 'gettransaction': {
+                const known = wallet.transactions[param];
+                if (!known) return { code: -5, message: 'Invalid or non...' };
+                const { category, confirmations } = known;
+                const details = [{ address: ADDRESS, category, amount: 50 }];
+                return { confirmations, details };
+            }
+            case 'sendmany':
+                if (wallet.paying === 'short of funds once') {
+                    wallet.paying = undefined;
+                    // as the processor reads it
+                    return { code: -6, message: 'insufficient funds' };
+                }
+                return wallet.paying
+                    ? { code: -4, message: 'Transaction too large' }
+                    : `payment ${wallet.payments!.length}`;
+        }
+        return { code: -32601, message: 'Method not found' };
+    };
+    const server = http.createServer((req, res) => {
+        let body = '';
+        req.on('data', (chunk) => (body += chunk));
+        req.on('end', () => {
+            const asked = JSON.parse(body);
+            if (wallet.down) {
+                const methods = [asked].flat().map((one: any) => one.method);
+                (wallet.dropped ??= []).push(methods);
+                return req.socket.destroy();
+            }
+            let { stops } = wallet;
+            if (asked.method === 'sendmany') {
+                (wallet.payments ??= []).push(asked.params[1]);
+                if (
+                    wallet.paying === 'says so in HTML' ||
+                    wallet.paying === 'breaks off'
+                )
+                    stops = wallet.paying;
+            }
+            if (stops === 'says so in HTML')
+                return void res.writeHead(503).end('<html>Unavailable</html>');
+            if (stops) {
+                res.writeHead(200, { 'Content-Length': 999 }).write('{"res');
+                return void real.setTimeout(() => req.socket.destroy(), 5);
+            }
+            // The number of decimals tells the processor the coin's precision
+            if (asked.method === 'getbalance')
+                return res.end('{"result":500.00000000,"error":null,"id":1}');
+            const one = ({ id, method, params }: any) => {
+                const result = answer(method, params);
+                return result?.code
+                    ? { id, result: null, error: result }
+                    : { id, result, error: null };
+            };
+            res.end(
+                JSON.stringify(
+                    Array.isArray(asked) ? asked.map(one) : one(asked)
+                )
+            );
+        });
+    });
+    wallets.push(server);
+    return new Promise<number>((resolve) =>
+        server.listen(0, HOST, () =>
+            resolve((server.address() as net.AddressInfo).port)
+        )
+    );
+}
+
+let coins = 0;
+async function payments(wallet: Wallet, blocks: string[], options: any = {}) {
+    const coin = `${RUN}_${++coins}`;
+    for (const hash of blocks)
+        await redis.sAdd(
+            `${coin}:blocksPending`,
+            [hash, `tx of ${hash}`, ROUND, MINER, 1700000000000].join(':')
+        );
+    await redis.hSet(`${coin}:shares:round${ROUND}`, MINER, '7');
+
+    const port = await startWallet(wallet);
+    const logs: string[] = [];
+    const log =
+        (severity: string) =>
+        (...args: any[]) =>
+            logs.push(`${severity} ${args.join(' ')}`);
+    process.env.pools = JSON.stringify({
+        [coin]: {
+            coin: { name: coin, symbol: 'PAY', algorithm: 'sha256' },
+            address: ADDRESS,
+            redis: { host: REDIS_HOST, port: PORT },
+            paymentProcessing: {
+                enabled: true,
+                paymentInterval: INTERVAL,
+                minimumPayment: 1000, // credits only: nothing is sent
+                minConf: 101,
+                daemon: { host: HOST, port, user: 'u', password: 'p' },
+                ...options
+            }
+        }
+    });
+    nextRun = nextTry = undefined;
+    setupPayments({
+        debug: log('debug'),
+        warning: log('warning'),
+        error: log('error'),
+        special: log('special')
+    } as any);
+    await until('the first run or try is planned', () => nextRun || nextTry);
+
+    const blocksIn = async (kind: string) =>
+        (await redis.sMembers(`${coin}:blocks${kind}`))
+            .map((entry: string) => entry.split(':')[0])
+            .sort();
+    return {
+        coin,
+        logs,
+        async tryAgain() {
+            const again = nextTry!;
+            nextTry = undefined;
+            again();
+            await until('a run or try is planned', () => nextRun || nextTry);
+        },
+        async run() {
+            const run = nextRun!;
+            nextRun = undefined;
+            run();
+            await until('the next run is planned', () => nextRun, 2000);
+        },
+        /** The last one: no other is planned after it. */
+        async lastRun() {
+            const ended = () => logs.filter((l) => l.includes('Finished'));
+            const before = ended().length;
+            const run = nextRun!;
+            nextRun = undefined;
+            run();
+            await until('the run ends', () => ended().length > before, 2000);
+            assert.equal(nextRun, undefined);
+        },
+        async books() {
+            return {
+                pending: await blocksIn('Pending'),
+                confirmed: await blocksIn('Confirmed'),
+                kicked: await blocksIn('Kicked'),
+                duplicate: await blocksIn('Duplicate'),
+                round: await redis.hGet(`${coin}:shares:round${ROUND}`, MINER),
+                current: await redis.hGet(`${coin}:shares:roundCurrent`, MINER),
+                balance: await redis.hGet(`${coin}:balances`, MINER),
+                paid: await redis.hGet(`${coin}:payouts`, MINER)
+            };
+        }
+    };
+}
+
+const books = {
+    pending: [] as string[],
+    confirmed: [] as string[],
+    kicked: [] as string[],
+    duplicate: [] as string[],
+    round: null as string | null,
+    current: null as string | null,
+    balance: null as string | null,
+    paid: null as string | null
+};
+const waiting = { ...books, pending: ['ours'], round: '7' };
+
+test('a block that the payment daemon has not got yet waits, and is credited', async (t) => {
+    if (!available) return t.skip('no redis');
+    const wallet: Wallet = { height: ROUND - 5, transactions: {}, chain: {} };
+    const p = await payments(wallet, ['ours']);
+    await p.run();
+    assert.deepEqual(await p.books(), waiting);
+
+    wallet.height = ROUND + 120;
+    wallet.chain[ROUND] = 'ours';
+    wallet.transactions['tx of ours'] = {
+        category: 'generate',
+        confirmations: 121
+    };
+    await p.run();
+    assert.deepEqual(await p.books(), {
+        ...books,
+        confirmed: ['ours'],
+        balance: '49.9996' // less the fee of the payout
+    });
+});
+
+test('an orphan, or a block nobody knows, is given up when the chain is 100 blocks further', async (t) => {
+    if (!available) return t.skip('no redis');
+    const orphan = { category: 'orphan', confirmations: 0 };
+    for (const known of [true, false]) {
+        const wallet: Wallet = {
+            height: ROUND + 99,
+            transactions: known ? { 'tx of ours': orphan } : {},
+            chain: {}
+        };
+        const p = await payments(wallet, ['ours']);
+        await p.run();
+        assert.deepEqual(await p.books(), waiting);
+
+        wallet.height += 1;
+        await p.run();
+        assert.deepEqual(await p.books(), {
+            ...books,
+            kicked: ['ours'],
+            current: '7' // its shares count in the round of now
+        });
+    }
+});
+
+test('a block that is on the chain is never given up, whatever the wallet says', async (t) => {
+    if (!available) return t.skip('no redis');
+    const p = await payments(
+        { height: ROUND + 500, transactions: {}, chain: { [ROUND]: 'ours' } },
+        ['ours']
+    );
+    await p.run();
+    assert.deepEqual(await p.books(), waiting);
+    assert.equal(
+        p.logs.filter((l) => l.includes('the wallet does not know its reward'))
+            .length,
+        1
+    );
+});
+
+test('two blocks of one height: the wrong one is found when the chain is 100 blocks further', async (t) => {
+    if (!available) return t.skip('no redis');
+    const wallet: Wallet = { height: ROUND - 5, transactions: {}, chain: {} };
+    const p = await payments(wallet, ['ours', 'stale']);
+    const both = { ...waiting, pending: ['ours', 'stale'] };
+    await p.run();
+    assert.deepEqual(await p.books(), both);
+
+    wallet.chain[ROUND] = 'ours';
+    wallet.height = ROUND + 99;
+    await p.run();
+    assert.deepEqual(await p.books(), both);
+
+    wallet.height = ROUND + 100;
+    await p.run();
+    assert.deepEqual(await p.books(), { ...waiting, duplicate: ['stale'] });
+});
+
+test('the payment daemon fails at any question: nothing changes, and the next run comes', async (t) => {
+    if (!available) return t.skip('no redis');
+    const wallet: Wallet = {
+        height: ROUND + 500,
+        transactions: {
+            'tx of ours': { category: 'generate', confirmations: 501 }
+        },
+        chain: { [ROUND]: 'ours' }
+    };
+    const p = await payments(wallet, ['ours']);
+    for (const method of [
+        'getblockcount',
+        'getblockhash',
+        'gettransaction',
+        'listunspent'
+    ]) {
+        wallet.fails = [method];
+        wallet.transactions['tx of ours'].category =
+            method === 'getblockhash' || method === 'getblockcount'
+                ? 'orphan'
+                : 'generate';
+        await p.run();
+        assert.deepEqual(await p.books(), waiting, method);
+    }
+    wallet.fails = [];
+    await p.run();
+    assert.deepEqual((await p.books()).confirmed, ['ours']);
+});
+
+for (const stops of ['says so in HTML', 'breaks off'] as const) {
+    test(`the payment daemon is stopped during a run, and ${stops}: the next run comes`, async (t) => {
+        if (!available) return t.skip('no redis');
+        const wallet: Wallet = {
+            height: ROUND + 500,
+            transactions: {
+                'tx of ours': { category: 'generate', confirmations: 501 }
+            },
+            chain: { [ROUND]: 'ours' }
+        };
+        const p = await payments(wallet, ['ours']);
+        wallet.stops = stops;
+        await p.run();
+        assert.deepEqual(await p.books(), waiting);
+        wallet.stops = undefined;
+        await p.run();
+        assert.deepEqual((await p.books()).confirmed, ['ours']);
+    });
+}
+
+const mature = (): Wallet => ({
+    height: ROUND + 120,
+    transactions: {
+        'tx of ours': { category: 'generate', confirmations: 121 }
+    },
+    chain: { [ROUND]: 'ours' }
+});
+test('the payments that the daemon refuses are tried again, and then they are in the books', async (t) => {
+    if (!available) return t.skip('no redis');
+    const wallet: Wallet = { ...mature(), paying: 'refuses' };
+    const p = await payments(wallet, ['ours'], { minimumPayment: 1 });
+    await p.run();
+    assert.deepEqual(await p.books(), waiting);
+    wallet.paying = undefined;
+    await p.run();
+    assert.deepEqual(await p.books(), {
+        ...books,
+        confirmed: ['ours'],
+        paid: '49.9996'
+    });
+    await p.run();
+    assert.deepEqual(wallet.payments, [
+        { [ADDRESS]: 49.9996 },
+        { [ADDRESS]: 49.9996 }
+    ]);
+});
+test('a payment that was booked by hand is a debt: the address is paid what it earns beyond it', async (t) => {
+    if (!available) return t.skip('no redis');
+    // The rig earns 49.9996. A debt on the address is read before its entry.
+    const cases: Array<{
+        booked: number;
+        on: string;
+        paying?: Wallet['paying'];
+        sent?: object[];
+        balances: object;
+        payouts: object;
+        total: string;
+    }> = [
+        {
+            booked: 30,
+            on: ADDRESS,
+            sent: [{ [ADDRESS]: 19.9996 }],
+            balances: { [ADDRESS]: '0' },
+            payouts: { [ADDRESS]: '0', [MINER]: '49.9996' },
+            total: '49.9996'
+        },
+        {
+            // on the entry that earns
+            booked: 30,
+            on: MINER,
+            sent: [{ [ADDRESS]: 19.9996 }],
+            balances: { [MINER]: '0' },
+            payouts: { [MINER]: '49.9996' },
+            total: '49.9996'
+        },
+        {
+            // 0.1 % of the reward is withheld, not of the debt
+            booked: 30,
+            on: ADDRESS,
+            paying: 'short of funds once',
+            sent: [{ [ADDRESS]: 19.9996 }, { [ADDRESS]: 19.9496004 }],
+            balances: { [ADDRESS]: '0' },
+            payouts: { [ADDRESS]: '0', [MINER]: '49.9496004' },
+            total: '49.9496004'
+        },
+        {
+            // what is left is below the minimum: nothing is sent
+            booked: 49.9,
+            on: ADDRESS,
+            balances: { [ADDRESS]: '-49.9', [MINER]: '49.9996' },
+            payouts: { [ADDRESS]: '49.9' },
+            total: '49.9'
+        }
+    ];
+    for (const { booked, on, paying, sent, ...after } of cases) {
+        const wallet: Wallet = { ...mature(), paying };
+        const p = await payments(wallet, ['ours'], { minimumPayment: 1 });
+        const key = (name: string) => `${p.coin}:${name}`;
+        // as in docs/guide.md
+        await redis
+            .multi()
+            .hIncrByFloat(key('balances'), on, -booked)
+            .hIncrByFloat(key('payouts'), on, booked)
+            .hIncrByFloat(key('stats'), 'totalPaid', booked)
+            .exec();
+        await p.run();
+        assert.deepEqual(wallet.payments, sent);
+        assert.deepEqual(
+            {
+                balances: { ...(await redis.hGetAll(key('balances'))) },
+                payouts: { ...(await redis.hGetAll(key('payouts'))) },
+                total: await redis.hGet(key('stats'), 'totalPaid')
+            },
+            after
+        );
+        assert.deepEqual((await p.books()).confirmed, ['ours']);
+    }
+});
+for (const paying of ['says so in HTML', 'breaks off'] as const) {
+    test(`the daemon stops while it makes the payments, and ${paying}: they may have been sent, and no others follow`, async (t) => {
+        if (!available) return t.skip('no redis');
+        const wallet: Wallet = { ...mature(), paying };
+        const p = await payments(wallet, ['ours'], { minimumPayment: 1 });
+        await p.lastRun();
+        assert.deepEqual(await p.books(), waiting);
+        assert.equal(wallet.payments!.length, 1);
+        assert.ok(p.logs.some((l) => l.includes('may have been sent')));
+    });
+}
+
+test('the payment daemon goes away during the check of two blocks: the next run comes, and does it', async (t) => {
+    if (!available) return t.skip('no redis');
+    // 100 blocks further: the check would find the wrong one now
+    const wallet: Wallet = {
+        height: ROUND + 100,
+        transactions: {},
+        chain: { [ROUND]: 'ours' }
+    };
+    const p = await payments(wallet, ['ours', 'stale']);
+    wallet.down = true;
+    await p.run();
+    assert.deepEqual(wallet.dropped, [
+        ['getblockcount', 'getblock', 'getblock']
+    ]);
+    assert.deepEqual(await p.books(), {
+        ...waiting,
+        pending: ['ours', 'stale']
+    });
+    wallet.down = false;
+    await p.run();
+    assert.deepEqual(await p.books(), { ...waiting, duplicate: ['stale'] });
+});
+
+for (const old of [false, true]) {
+    test(`the payment daemon${old ? ' (older than 0.17)' : ''} is away at the start: payments are set up when it is there`, async (t) => {
+        if (!available) return t.skip('no redis');
+        const wallet: Wallet = {
+            height: ROUND + 120,
+            transactions: {
+                'tx of ours': { category: 'generate', confirmations: 121 }
+            },
+            chain: { [ROUND]: 'ours' },
+            old,
+            down: true
+        };
+        const p = await payments(wallet, ['ours']);
+        const ready = () =>
+            p.logs.filter((l) => l.includes('Payment processing setup with'))
+                .length;
+        assert.deepEqual([!!nextRun, ready()], [false, 0]);
+        wallet.down = false;
+        wallet.fails = [
+            'getaddressinfo',
+            'validateaddress',
+            'getbalance',
+            'listunspent'
+        ];
+        await p.tryAgain();
+        assert.deepEqual([!!nextRun, ready()], [false, 0]);
+        wallet.fails = [];
+        await p.tryAgain();
+        assert.deepEqual([!!nextRun, ready()], [true, 1]);
+        await p.run();
+        assert.deepEqual((await p.books()).confirmed, ['ours']);
+    });
+}

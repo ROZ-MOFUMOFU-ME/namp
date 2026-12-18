@@ -43,6 +43,85 @@ generated commit list, this file the summary.
   rebroadcast without a template waits `jobRebroadcastTimeout` and tries
   again. A connection closed before the handshake is no longer blamed on
   the magic alone: a full or starting daemon does the same.
+- Several daemons in `daemons` back each other up. The first one that is of
+  use does the work and the others stand by. Every stratum worker looks at all
+  of them every 5 seconds and moves to the first good one in the list, with
+  its miners connected, after three bad looks in a row: no answer within 5
+  seconds, no block template, another coin's daemon or genesis block, more
+  than 5 blocks behind the furthest that any of them has been on the pool's
+  chain, or still without a block that another one had at the look before. The
+  job then comes from the new one, also when that one is a little behind the
+  old one. One further up in the list takes over again once it was good for 10
+  minutes. Two daemons used to be worse than one: the pool started only when
+  both answered, took templates from both at once, kept its P2P connection to
+  the first, and did not record a block that one of them took while the other
+  was down or refused it. A found block still goes to all of them, and one
+  that has it is now enough, also on a side branch (one that refused it has to
+  have it on its main chain), also when its answer to `submitblock` was lost,
+  or when it hangs and takes the block up to 10 minutes later. When none has
+  it the log says so, and the share counts. Any other request to one of
+  several daemons is given up after 30 seconds. Ethash pools do the same with
+  `eth_getWork`, and leave out a node whose blocks pay another address than
+  the pool's or that has another `eth_chainId`; a node without work gets the
+  pool's address and `miner_start(0)` when its `miner` API is open, also one
+  that stands by. With one daemon the same requests go out as before, and wait
+  for their answers as long as before. See
+  [Several daemons](docs/guide.md#several-daemons).
+- A daemon that gives an empty block template, stops between two questions
+  while the pool waits for it to catch up, or has a port in the config that
+  does not exist no longer ends the pool process. The log says what is wrong.
+- A pending block is given up only when the wallet's daemon is 100 blocks
+  past it and has another block at its height. A daemon that had just
+  restarted, was behind or followed a side branch for a while does not know
+  a good block, and one payment run at that moment moved it to
+  `<coin>:blocksKicked`: its reward stayed in the pool wallet, credited to
+  nobody. Such a block now stays pending, also when two entries of one height
+  are compared; if the chain has the block but the wallet does not know its
+  reward, the log says so.
+- Payments go on after their daemon has failed. When it was away or still
+  loading at the pool's start, was stopped while a payment run waited for its
+  answer, or gave an error while a run read the wallet's balance
+  (`listunspent`) or compared two blocks of one height, there were no
+  payments until the pool was restarted. The setup is now tried again every
+  minute, and a run that fails ends, so that the next one comes. For that a
+  request now ends with an error also when the answer breaks off, is not JSON
+  (a daemon that shuts down says `503` in HTML) or refuses the login; it used
+  to end with nothing at all.
+- A payment whose answer is lost is not made again by the same process. When
+  the daemon stopped, or the connection broke, before the answer to
+  `sendmany` (Ethash: `eth_sendTransaction`) was there, it may have paid; but
+  the balances were left as they were, and the next run paid them a second
+  time. Payments of that pool now stop in that payment process, and the log
+  says to look into the wallet first. A new payment process pays again, also
+  the one that namp starts 2 seconds after a crash. What to do before that:
+  [When the answer to a payment is lost](docs/guide.md#when-the-answer-to-a-payment-is-lost),
+  and for Ethash [ethash.md](docs/ethash.md#block-maturity-and-payouts).
+  (Without any connection nothing was sent, and the next run tries again.)
+- An entry below 0 in `<coin>:balances` is a debt: it counts against the other
+  entries of the same address, which is paid only what it earns beyond it.
+  That is how the guide books a payment that went out but is in no books.
+  Before, the Bitcoin-type payments could drop it (the entry that came next
+  replaced it in the sum) and the Ethash ones left it out.
+- Ethash: the books of a payout are written all at once. They took several
+  commands, and when Redis failed between two of them, the next run paid the
+  rest of the balance again. When it fails now, payouts stop and the log has
+  the transaction. Each payment run ends with `Finished interval` in the log,
+  as on the other pools. A wallet that its rigs spell in two ways (`0xAbC…`,
+  `0xabc…`) is paid as one, and a balance that is no number is refused, not paid
+  in every run.
+- With several daemons, a block that a daemon calls `duplicate` (it has it
+  already, from another daemon over P2P) is looked up with `getblock`, like an
+  `inconclusive` one, and no longer dropped as rejected. With one daemon it is
+  still a rejection, as before.
+- A found block no longer holds up the miners of its pool process. The
+  process waited until the disk had the block's file in `unrecorded-blocks/`;
+  while a disk was busy, that took up to 14 seconds in a test, with no
+  answer to a share and no new job. The file is written at once as before
+  and reaches the disk in the background; the log says so if it does not, and
+  names a file that a power cut left half written.
+- An Ethash miner whose share solves a block is answered at once. The answer
+  waited for the node's answer to `eth_submitWork`, so that there was none while
+  the node hung, and a miner gives up a connection that stays silent.
 - The live stats stream (`/api/live_stats`) delivers its updates. The
   website compresses its responses, and the periodic stats pushes were
   written without a flush, so they stayed in the compressor; nginx, seeing
@@ -150,6 +229,10 @@ generated commit list, this file the summary.
   (the website parses every request body with it). i18next 27,
   react-i18next 18 and @exodus/bitcoinjs-lib-zcash 1.0 are new majors. npm
   no longer needs the `legacy-peer-deps` setting, so `.npmrc` is gone.
+- The example config takes a stats snapshot every 30 seconds instead of
+  every 5 minutes. Pools set up from it showed numbers up to 5 minutes
+  old, although an update has been cheap since stats reads only the newest
+  blocks. A config of your own keeps its `website.stats.updateInterval`.
 - The web UI footer said NAMP is licensed under the MIT License (wording
   inherited from the NOMP-era portal). It now names the GNU GPL v2.0 and
   links to the repository's `LICENSE`.

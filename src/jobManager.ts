@@ -156,7 +156,13 @@ class JobManager extends events.EventEmitter {
         };
 
         // returns true if processed a new block
-        this.processTemplate = function (this: any, rpcData: any) {
+        // isFirst: the first template of the daemon that the pool works with
+        // from now on
+        this.processTemplate = function (
+            this: any,
+            rpcData: any,
+            isFirst?: boolean
+        ) {
             /* Block is new if A) its the first block we have seen so far or B) the blockhash is different and the
            block height is greater than the one we have */
             let isNewBlock = typeof _this.currentJob === 'undefined';
@@ -167,8 +173,13 @@ class JobManager extends events.EventEmitter {
             ) {
                 isNewBlock = true;
 
-                // If new block is outdated/out-of-sync than return
-                if (rpcData.height < _this.currentJob.rpcData.height)
+                // If new block is outdated/out-of-sync than return. Not if it is
+                // the daemon that is another one: what is found on a block that
+                // this one does not have is lost, also while it is a little behind
+                if (
+                    rpcData.height < _this.currentJob.rpcData.height &&
+                    !isFirst
+                )
                     return false;
             }
 

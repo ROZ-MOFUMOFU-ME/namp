@@ -4,6 +4,7 @@ import http from 'node:http';
 import net from 'node:net';
 
 import { createEthashPool } from '../src/ethashPool.ts';
+import { freePort } from './helpers/freePort.ts';
 
 /*
  * Security behaviour of the public surfaces.
@@ -111,7 +112,7 @@ async function startPool(ports: any, authorizeFn?: any) {
 }
 
 test('stratum refuses work and submissions before a login', async () => {
-    const port = 4100 + (process.pid % 100);
+    const port = await freePort();
     await startPool({ [port]: { diff: 1000 } });
 
     const client = rawClient(port);
@@ -134,7 +135,7 @@ test('stratum refuses work and submissions before a login', async () => {
 });
 
 test('stratum drops a flooding connection instead of doing its work', async () => {
-    const port = 4200 + (process.pid % 100);
+    const port = await freePort();
     await startPool({ [port]: { diff: 1000 } });
 
     const client = rawClient(port);
@@ -153,7 +154,7 @@ test('stratum drops a flooding connection instead of doing its work', async () =
 });
 
 test('an oversized line is dropped rather than buffered', async () => {
-    const port = 4300 + (process.pid % 100);
+    const port = await freePort();
     await startPool({ [port]: { diff: 1000 } });
 
     const client = rawClient(port);
@@ -180,7 +181,7 @@ function closedBy(socket: net.Socket): Promise<boolean> {
 }
 
 test('a line that is not a JSON object closes only its own connection', async () => {
-    const port = 4500 + (process.pid % 100);
+    const port = await freePort();
     await startPool({ [port]: { diff: 1000 } });
 
     // "null" parses and used to reach the handler, which threw there: one
@@ -202,7 +203,7 @@ test('a line that is not a JSON object closes only its own connection', async ()
 });
 
 test('eth_submitWork with params that are not three strings is refused', async () => {
-    const port = 4600 + (process.pid % 100);
+    const port = await freePort();
     await startPool({ [port]: { diff: 1000 } });
 
     const miner = rawClient(port);
@@ -228,7 +229,7 @@ test('eth_submitWork with params that are not three strings is refused', async (
 });
 
 test('a handler that throws costs its own connection, not the pool', async () => {
-    const port = 4700 + (process.pid % 100);
+    const port = await freePort();
     // Stands in for any bug behind a message: an authorizer that throws.
     await startPool(
         { [port]: { diff: 1000 } },

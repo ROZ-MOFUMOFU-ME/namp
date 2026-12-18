@@ -111,7 +111,7 @@ cp config_example.json config.json
         "stratumHost": "pool.example.com", // shown on the Getting Started page; also the default blockIdentifier
         "branding": { ... },        // see "Branding" below; config_example.json has every key
         "stats": {
-            "updateInterval": 300,          // s between stats snapshots (and SSE pushes)
+            "updateInterval": 30,           // s between stats snapshots (and SSE pushes)
             "historicalRetention": 28800,   // s of history kept for the charts
             "hashrateWindow": 600           // s of shares used for hashrate figures
         },
@@ -230,7 +230,7 @@ cp pool_configs/examples/bitcoin.json pool_configs/
 
     "poolId": "main",               // region label when several stratum instances serve one coin
 
-    "daemons": [                    // one or more; all are polled, any can submit a block
+    "daemons": [                    // the first does the work, any others stand by (see Several daemons)
         { "host": "127.0.0.1", "port": 8332, "user": "rpcuser", "password": "rpcpassword" }
     ],
 
@@ -247,23 +247,86 @@ Any key of `defaultPoolConfigs` (`banning`, `connectionTimeout`,
 for this pool. Ethash pools use a smaller shape described in
 [ethash.md](ethash.md#pool-configuration).
 
+### Several daemons
+
+Write two daemons of the coin in `daemons`, the preferred one first, and the
+pool goes on when one of them is gone:
+
+```json
+"daemons": [
+    { "host": "127.0.0.1", "port": 8332, "user": "rpcuser", "password": "rpcpassword" },
+    { "host": "10.0.0.2", "port": 8332, "user": "rpcuser", "password": "rpcpassword" }
+]
+```
+
+- One daemon does the work, the others stand by. Every stratum worker looks at
+  all of them every 5 seconds. After three bad looks in a row the first good
+  one in the list takes over: the miners stay connected and get a job from
+  it. A look is bad when the daemon does not answer within 5 seconds, gives
+  no block template or an empty one, does not accept the pool `address`
+  (another coin's daemon), is on another chain (a testnet, or a fork with a
+  genesis block of its own), is more than 5 blocks behind the furthest that
+  any of them has been on the pool's chain since that worker started, or
+  still lacks a block that another one had at the look before.
+- Each stratum worker settles the pool's chain at the first look at which a
+  daemon names its genesis block and its height: it is the chain of the first
+  such daemon in the list, and stays until the worker is started again. So
+  make sure that every daemon in the list is on the right chain: when the
+  others do not answer at that look, any one of them can settle it, and one
+  that names another genesis block never does the work. A fork that shares the
+  genesis block, and a daemon that cannot name it, are told apart by their
+  height alone.
+- A daemon further up in the list takes over again once it was good for 10
+  minutes. At start the pool takes the first good one, and waits while there
+  is none. Later, while none is good, it keeps the one it has, also when that
+  one has fallen behind; one that is more than 5 blocks behind does not take
+  over, also when it is the only one that answers.
+- A found block goes to all of them, and is recorded as soon as one of them
+  has it, also on a side branch, where it may win yet. A daemon that refused
+  the block has to have it on its main chain, for a daemon keeps a block that
+  it refused too. One that hangs has 10 minutes to go on and take it. When
+  none of them has it, the log names the block (`No daemon took the block …`),
+  and only the share counts.
+- A request to one of several daemons is given up after 30 seconds without an
+  answer, and the questions about a found block after 10 minutes. With one
+  daemon a request waits for its answer as long as it always did.
+- The P2P connection moves along. `p2p.host` and `p2p.port` are for the first
+  daemon; the others are reached at their own `host` and at the same port, or
+  at the `p2pPort` of their entry. Write both if the ports differ: an
+  automatic `p2p.port` is that of the first daemon that answers.
+- Payments do not move: `paymentProcessing.daemon` is the one daemon whose
+  wallet holds `address`. While it is down nothing is paid, and the blocks
+  found meanwhile stay pending until it is back: then a block on its chain is
+  credited as usual, and one that lost is given up once that daemon is 100
+  blocks past it and has another block at its height. The other daemons need
+  no wallet, except on a PoS chain, where the pool reads the public key of
+  `address` from it.
+
+The log names the daemon in use (`Working with daemon 1 (10.0.0.2:8332) now,
+no longer with daemon 0 (127.0.0.1:8332)`) and says why one is of no use. RPC
+is plain HTTP: between hosts use a private network or a tunnel, and let only
+the pool's host in (`rpcallowip` and the firewall).
+
 ### Settings namp works out
 
-At start, before it forks anything, the master asks each pool's first daemon
-for what a config would otherwise have to spell out, and logs the result
-(`Automatic settings: …`):
+At start, before it forks anything, the master asks each pool's daemon (the
+first that answers) for what a config would otherwise have to spell out, and
+logs the result (`Automatic settings: …`):
 
-| Setting                                                         | Left out (or `"auto"`)                                                                                         |
-| --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `coin.blockTime`                                                | The average spacing of the last 1,000 blocks. PoS/PoW chains are not measured: write their PoW spacing.        |
-| `blockRefreshInterval`                                          | A fifth of the block time, 1 to 5 s (Ethash pools: `eth_getWork` every 500 ms).                                |
-| `p2p.host`, `p2p.port`                                          | The first daemon's host; the port it advertises, or the one its inbound peers came in on.                      |
-| `coin.getInfo`, `coin.noNetworkInfo`, `coin.noGetnetworkhashps` | Set for a daemon that answers "Method not found" to `getblockchaininfo`, `getnetworkinfo`, `getnetworkhashps`. |
+| Setting                                                         | Left out (or `"auto"`)                                                                                                    |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `coin.blockTime`                                                | The average spacing of the last 1,000 blocks. PoS/PoW chains are not measured: write their PoW spacing.                   |
+| `blockRefreshInterval`                                          | A fifth of the block time, 1 to 5 s (Ethash pools: `eth_getWork` every 500 ms).                                           |
+| `p2p.host`, `p2p.port`                                          | The first daemon's host; the port that the first daemon that answers advertises, or the one its inbound peers came in on. |
+| `coin.getInfo`, `coin.noNetworkInfo`, `coin.noGetnetworkhashps` | Set for a daemon that answers "Method not found" to `getblockchaininfo`, `getnetworkinfo`, `getnetworkhashps`.            |
 
-A value written in the config always wins. A daemon that cannot be reached at
-start leaves these at their old defaults until the next start; the pool itself
-does not start without it either. A daemon behind NAT with no inbound peers
-cannot name its P2P port: the log says so, and `p2p.port` has to be written.
+A value written in the config always wins. When no daemon can be reached at
+start, these stay at their old defaults until the next start, also when a
+daemon comes back. A pool with one daemon does not start then either; one
+with several starts as soon as one of them is good, with those defaults, so
+write the settings that matter into its config. A daemon behind NAT with no
+inbound peers cannot name its P2P port: the log says so, and `p2p.port` has to
+be written.
 
 Difficulty units: on `sha256` a share of difficulty 1 is 2³² hashes; scrypt
 and the yescrypt/yespower family count 2¹⁶ hashes per difficulty unit. The
@@ -337,6 +400,75 @@ Redis (`<coin>:recordedBlock:<hash>`, kept for 7 days) keeps a block from
 being recorded twice. A file that stays in the directory is a block nobody
 has been credited for yet: check the log and the pool's Redis address, and
 keep the directory when moving or reinstalling a pool.
+
+### When the answer to a payment is lost
+
+A payment run sends all payments in one `sendmany`, and writes them to the
+books when the daemon names the transaction. When that answer is lost, because
+the daemon stopped or the connection broke in the middle of it, nobody knows
+whether the payments went out. The payment process then makes no more
+payments for that pool, so that nobody is paid twice, and the log says `The
+answer to sendmany is lost (…), and the payments may have been sent`; the
+warning before it has the addresses and the amounts. Miners go on.
+
+That holds only while that payment process runs. A new one pays again: the one
+that namp starts 2 seconds after a crash of the old one, and the one that comes
+with each start of namp, by hand or by a process manager that restarts it every
+day. So:
+
+1. Stop namp, and keep a process manager from starting it: then no payment
+   process runs, and the log is final. Do it while no pool is in a payment run
+   (each run ends with `Finished interval` in the log, at `logLevel` `debug`,
+   and the pool's next one begins `paymentInterval` seconds later): a run that
+   is cut off may be made twice, and the log does not say so. Set
+   `paymentProcessing.enabled` to `false` for each pool whose log says `is lost`
+   or `No more payouts`, and start namp again. Those pools pay nothing now, and
+   their miners go on.
+2. Wait until the daemon is in sync and done with the request: `getrpcinfo` no
+   longer lists the `sendmany` (a daemon without `getrpcinfo` is done with it
+   once it has been started again).
+3. Look for payments that are in the wallet and not in the books.
+   `listtransactions "*" 100 0` shows the last 100 entries,
+   `listtransactions "*" 100 100` the 100 before them, and so on: go back to
+   where the run with the first `is lost` line began (the pool's
+   `Finished interval` before it, or the start of namp). A payment has a `send`
+   entry for each address that the warning names, with what it pays there (an
+   `amount` below 0) and its `txid`. The books have it when `<coin>:payments`
+   has that `txid`, or that of one that pays the same and that it names in
+   `walletconflicts` (its fee was raised later, say). One with `confirmations`
+   below 0 pays nothing; of several that name each other, only the one that gets
+   1 or more does: wait for that. When the wallet has none that the books do not
+   have, nothing more was paid.
+4. Put each of them in the books, without waiting for its confirmations (the
+   pool does not wait for them either when the answer comes). Between `MULTI`
+   and `EXEC`, for each address, with what it paid there:
+
+    ```
+    HINCRBYFLOAT <coin>:balances <address> -<paid>
+    HINCRBYFLOAT <coin>:payouts <address> <paid>
+    HINCRBYFLOAT <coin>:stats totalPaid <paid>
+    ```
+
+    and once, with all that it paid, so that the books have it from now on
+    (`<time>` is in milliseconds):
+
+    ```
+    ZADD <coin>:payments <time> '{"time":<time>,"txid":"<txid>","paid":<all>}'
+    ```
+
+    The balance may go below 0: that is a debt, set off against what the address
+    has earned in the blocks that are still in `<coin>:blocksPending`, and what
+    it will earn.
+
+    A payment that the books have and that pays nothing (`confirmations` below
+    0, and none that pays the same in its place) comes out with the same
+    commands, each sign the other way round, and with
+    `ZREM <coin>:payments '<its record>'` in place of the `ZADD`.
+
+5. Set `enabled` to `true` again and restart namp, again while no pool is in a
+   payment run. While you cannot tell what was paid, keep payments off.
+
+Ethash pools: see [ethash.md](ethash.md#block-maturity-and-payouts).
 
 ### Redis with a standby (Sentinel)
 
