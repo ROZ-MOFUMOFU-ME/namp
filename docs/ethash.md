@@ -259,10 +259,20 @@ confirmations) is resolved against the chain itself:
 | ------------------------------------------ | ----------------------------------------------------------------------- |
 | The block at that height carries our nonce | `blockReward` + tx fees + uncle-inclusion bonus (`blockReward/32` each) |
 | An uncle within 7 blocks carries our nonce | `blockReward × (8 − depth) / 8`                                         |
-| Neither                                    | Orphan — its round's shares return to the current round                 |
+| Neither                                    | Orphan — see below                                                      |
 
-Credits are split over the block's round shares and held in **wei**
-(BigInt end to end; a float cannot represent wei) in `<coin>:balances`.
+Credits are split over the block's round shares in **wei** (BigInt; a float
+cannot represent wei) and kept in coins, with 8 decimals, in
+`<coin>:balances`.
+
+The pool can have several blocks at one height: one in the chain and the others
+its uncles. They share one round of shares, so a height is settled as a whole:
+once every block that the pool has there is decided, each reward is split over
+the same shares, and everything is written to Redis in one `MULTI`. If the node
+cannot answer for one of them, the whole height waits for the next run. The shares
+return to the current round only if every block of the height is an orphan. A
+block whose round has no shares on record is credited to its finder, and the
+log says `has no shares on record`.
 
 Payouts aggregate every rig of a wallet, and any wallet at or above
 `minimumPayment` is paid with a single `eth_sendTransaction` from the pool

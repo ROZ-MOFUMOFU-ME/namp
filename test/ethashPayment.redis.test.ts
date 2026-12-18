@@ -71,9 +71,20 @@ function startMockGeth(state: ChainState): Promise<http.Server> {
                 case 'eth_blockNumber':
                     result = '0x' + state.height.toString(16);
                     break;
-                case 'eth_getBlockByNumber':
-                    result = state.blocks[parseInt(call.params[0], 16)] ?? null;
+                case 'eth_getBlockByNumber': {
+                    const number = parseInt(call.params[0], 16);
+                    const other = {
+                        number: call.params[0],
+                        nonce: '0x0000000000000000',
+                        difficulty: '0x64',
+                        uncles: [],
+                        transactions: []
+                    };
+                    result =
+                        state.blocks[number] ??
+                        (number <= state.height ? other : null);
                     break;
+                }
                 case 'eth_getUncleByBlockNumberAndIndex':
                     result =
                         state.uncles[
@@ -105,6 +116,9 @@ function startMockGeth(state: ChainState): Promise<http.Server> {
                 default:
                     error = { code: -32601, message: 'Method not found' };
             }
+            if (result === 'busy')
+                error = { code: -32000, message: 'the node is busy' };
+            if (result === 'busy' || result === 'missing') result = null;
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(
                 JSON.stringify({ jsonrpc: '2.0', id: call.id, result, error })
@@ -158,6 +172,46 @@ async function makeProcessor(
     cleanup.push(() => processor.stop());
     assert.equal(setupOk, true, 'setup must succeed');
     return processor;
+}
+
+/**
+ * A way to Redis that breaks off once: at the first EXEC, or at the answer to
+ * it, the first array (or error) that comes after it.
+ */
+async function brokenWay(written: boolean) {
+    let breaks = true;
+    const sockets: net.Socket[] = [];
+    const way = net.createServer((near) => {
+        const far = net.connect(PORT, HOST);
+        const end = () => [near, far].forEach((one) => one.destroy());
+        let asked = '';
+        let kept: string | undefined;
+        sockets.push(near, far);
+        for (const one of [near, far]) one.on('error', end).on('close', end);
+        near.on('data', (data) => {
+            asked += data;
+            if (breaks && asked.includes('EXEC')) {
+                breaks = false;
+                if (!written) return end();
+                kept = '';
+            }
+            far.write(data);
+        });
+        far.on('data', (data) => {
+            if (kept === undefined) return near.write(data);
+            kept += data;
+            if (/(^|\n)[*-]/.test(kept)) end();
+        });
+    });
+    await new Promise<void>((resolve) => way.listen(0, '127.0.0.1', resolve));
+    cleanup.push(() => {
+        sockets.forEach((socket) => socket.destroy());
+        way.close();
+    });
+    return {
+        port: (way.address() as net.AddressInfo).port,
+        broke: () => !breaks
+    };
 }
 
 /** A pending entry the shareProcessor would have written for a found block. */
@@ -406,6 +460,240 @@ test('an orphan returns its shares to the current round', async (t) => {
     );
 });
 
+const UNCLE_NONCE = '0x1122334455667788';
+const ORPHAN_NONCE = '0x99aabbccddeeff00';
+
+/** Height 100 holds a block of the pool, height 101 an uncle of it beside that. */
+function blockAndUncle(): ChainState {
+    const other = { nonce: '0x1111111111111111', transactions: [] };
+    return {
+        height: 200,
+        blocks: {
+            100: {
+                number: '0x64',
+                nonce: NONCE,
+                difficulty: '0x64',
+                uncles: [],
+                transactions: [{ hash: '0xt1', gasPrice: '0x0' }]
+            },
+            101: {
+                number: '0x65',
+                difficulty: '0x64',
+                uncles: ['0xu1'],
+                ...other
+            }
+        },
+        uncles: { '101:0': { number: '0x64', nonce: UNCLE_NONCE } },
+        receipts: { '0xt1': { gasUsed: '0x5208', effectiveGasPrice: '0x0' } },
+        sent: [],
+        unlockCalls: [],
+        unlockAccepts: true
+    };
+}
+
+/** Pending blocks of the pool at height 100, in this order, with their round: 3 to 1. */
+async function seedOneHeight(nonces: string[], window = false) {
+    for (const [i, nonce] of nonces.entries()) {
+        await redis.sAdd(
+            `${COIN}:blocksPending`,
+            `0xheader${i}:${nonce}:100:${WALLET_B}.rig2:1234567890`
+        );
+        await redis.hSet(`${COIN}:blocksPendingConfirms`, `0xheader${i}`, 9);
+    }
+    const round = { [`${WALLET_A}.rig1`]: 3, [`${WALLET_B}.rig2`]: 1 };
+    if (window)
+        await redis.rPush(
+            `${COIN}:shares:pplnsRound100`,
+            Object.entries(round).map(([worker, diff]) => `${worker}:${diff}`)
+        );
+    else await redis.hSet(`${COIN}:shares:round100`, round);
+}
+
+async function ledger() {
+    const balances = await redis.hGetAll(`${COIN}:balances`);
+    return {
+        a: Number(balances[`${WALLET_A}.rig1`] || 0),
+        b: Number(balances[`${WALLET_B}.rig2`] || 0),
+        pending: [
+            await redis.sCard(`${COIN}:blocksPending`),
+            await redis.hLen(`${COIN}:blocksPendingConfirms`)
+        ].join(),
+        confirmed: await redis.sCard(`${COIN}:blocksConfirmed`),
+        kicked: await redis.sCard(`${COIN}:blocksKicked`),
+        rounds: await redis.exists([
+            `${COIN}:shares:round100`,
+            `${COIN}:shares:pplnsRound100`,
+            `${COIN}:shares:roundCurrent`
+        ])
+    };
+}
+
+for (const paymentMode of ['prop', 'pplns'])
+    for (const nonces of [
+        [NONCE, UNCLE_NONCE],
+        [UNCLE_NONCE, NONCE]
+    ])
+        test(`${paymentMode}: a block and an uncle of one height are both split by their round (${nonces[0] === NONCE ? 'block' : 'uncle'} first)`, async (t) => {
+            if (!available) return t.skip('no redis');
+            const processor = await makeProcessor(blockAndUncle(), {
+                paymentMode,
+                minimumPayment: 1000
+            });
+            await seedOneHeight(nonces, paymentMode === 'pplns');
+
+            await processor.runOnce();
+
+            // 2 coins and 7/8 of 2, 3 to 1: none of it is left to nobody
+            assert.deepEqual(await ledger(), {
+                a: 2.8125,
+                b: 0.9375,
+                pending: '0,0',
+                confirmed: 2,
+                kicked: 0,
+                rounds: 0
+            });
+        });
+
+for (const nonces of [
+    [NONCE, ORPHAN_NONCE],
+    [ORPHAN_NONCE, NONCE],
+    [NONCE, NONCE]
+])
+    test(`a round goes to the block that earned it, not back for its orphan (${nonces.map((nonce) => (nonce === NONCE ? 'block' : 'orphan')).join(', ')})`, async (t) => {
+        if (!available) return t.skip('no redis');
+        const processor = await makeProcessor(blockAndUncle(), {
+            minimumPayment: 1000
+        });
+        await seedOneHeight(nonces);
+
+        await processor.runOnce();
+
+        // the same for a block that is on record twice: it is paid once
+        assert.deepEqual(await ledger(), {
+            a: 1.5,
+            b: 0.5,
+            pending: '0,0',
+            confirmed: 1,
+            kicked: 1,
+            rounds: 0
+        });
+    });
+
+for (const [part, key, what] of [
+    ['receipts', '0xt1', 'busy'],
+    ['blocks', '100', 'missing'],
+    ['blocks', '101', 'busy'],
+    ['blocks', '101', 'missing'],
+    ['uncles', '101:0', 'busy'],
+    ['uncles', '101:0', 'missing']
+] as const)
+    test(`a height is settled as a whole: all of its blocks wait while the node cannot answer for one (${part} ${key} ${what})`, async (t) => {
+        if (!available) return t.skip('no redis');
+        const state = blockAndUncle();
+        const answers: Record<string, any> = state[part];
+        const answer = answers[key];
+        answers[key] = what;
+        const processor = await makeProcessor(state, { minimumPayment: 1000 });
+        await seedOneHeight([UNCLE_NONCE, NONCE]);
+
+        await processor.runOnce();
+        assert.deepEqual(await ledger(), {
+            a: 0,
+            b: 0,
+            pending: '2,2',
+            confirmed: 0,
+            kicked: 0,
+            rounds: 1
+        });
+
+        answers[key] = answer;
+        await processor.runOnce();
+        const { a, b, pending, rounds } = await ledger();
+        assert.deepEqual([a, b, pending, rounds], [2.8125, 0.9375, '0,0', 0]);
+    });
+
+test("a block without shares on record is its finder's, and the log says so", async (t) => {
+    if (!available) return t.skip('no redis');
+    const warnings: string[] = [];
+    const processor = await makeProcessor(
+        blockAndUncle(),
+        { minimumPayment: 1000 },
+        { [POOL_ADDRESS]: 1 },
+        {
+            logger: {
+                ...silentLogger,
+                warning: (...args: any[]) => warnings.push(args.join(' '))
+            }
+        }
+    );
+    await seedOneHeight([NONCE]);
+    await redis.del(`${COIN}:shares:round100`);
+
+    await processor.runOnce();
+
+    const { a, b, confirmed } = await ledger();
+    assert.deepEqual([a, b, confirmed], [0, 1.98, 1]);
+    assert.equal(
+        Number(await redis.hGet(`${COIN}:balances`, POOL_ADDRESS)),
+        0.02
+    );
+    assert.ok(
+        warnings.some((line) => line.includes('Block 100 has no shares')),
+        warnings.join('\n')
+    );
+});
+
+test('a credit that Redis refuses is in the log, and the rest is written', async (t) => {
+    if (!available) return t.skip('no redis');
+    const errors: string[] = [];
+    const processor = await makeProcessor(
+        blockAndUncle(),
+        { minimumPayment: 1000 },
+        undefined,
+        {
+            logger: {
+                ...silentLogger,
+                error: (...args: any[]) => errors.push(args.join(' '))
+            }
+        }
+    );
+    await seedOneHeight([NONCE]);
+    await redis.hSet(`${COIN}:balances`, `${WALLET_A}.rig1`, 'x');
+
+    await processor.runOnce();
+
+    const { b, pending, confirmed, rounds } = await ledger();
+    assert.deepEqual([b, pending, confirmed, rounds], [0.5, '0,0', 1, 0]);
+    assert.ok(
+        errors.some((line) => line.includes(`${WALLET_A}.rig1 1.5: `)),
+        errors.join('\n')
+    );
+});
+
+for (const written of [false, true])
+    test(`a block is credited once when Redis breaks off ${written ? 'after' : 'before'} it is settled`, async (t) => {
+        if (!available) return t.skip('no redis');
+        const way = await brokenWay(written);
+        const processor = await makeProcessor(
+            blockAndUncle(),
+            { minimumPayment: 1000 },
+            undefined,
+            { redisPort: way.port }
+        );
+        await seedOneHeight([NONCE, UNCLE_NONCE]);
+
+        await assert.rejects(processor.runOnce());
+        assert.equal(way.broke(), true);
+        assert.equal((await ledger()).pending, written ? '0,0' : '2,2');
+
+        await processor.runOnce();
+        const { a, b, pending, confirmed } = await ledger();
+        assert.deepEqual(
+            [a, b, pending, confirmed],
+            [2.8125, 0.9375, '0,0', 2]
+        );
+    });
+
 test('payouts aggregate rigs per wallet and zero the paid balances', async (t) => {
     if (!available) return t.skip('no redis');
     const state: ChainState = {
@@ -587,40 +875,7 @@ for (const payout of ['broken off', 'not JSON'] as const) {
 for (const written of [false, true])
     test(`a payout is not made again when Redis breaks off ${written ? 'after' : 'before'} its books are written`, async (t) => {
         if (!available) return t.skip('no redis');
-        // A way to Redis that breaks off once: at the first EXEC, or at the
-        // answer to it, the first array (or error) that comes after it.
-        let breaks = true;
-        const sockets: net.Socket[] = [];
-        const way = net.createServer((near) => {
-            const far = net.connect(PORT, HOST);
-            const end = () => [near, far].forEach((one) => one.destroy());
-            let asked = '';
-            let kept: string | undefined;
-            sockets.push(near, far);
-            for (const one of [near, far])
-                one.on('error', end).on('close', end);
-            near.on('data', (data) => {
-                asked += data;
-                if (breaks && asked.includes('EXEC')) {
-                    breaks = false;
-                    if (!written) return end();
-                    kept = '';
-                }
-                far.write(data);
-            });
-            far.on('data', (data) => {
-                if (kept === undefined) return near.write(data);
-                kept += data;
-                if (/(^|\n)[*-]/.test(kept)) end();
-            });
-        });
-        await new Promise<void>((resolve) =>
-            way.listen(0, '127.0.0.1', resolve)
-        );
-        cleanup.push(() => {
-            sockets.forEach((socket) => socket.destroy());
-            way.close();
-        });
+        const way = await brokenWay(written);
         const state: ChainState = {
             height: 200,
             blocks: {},
@@ -632,7 +887,7 @@ for (const written of [false, true])
         };
         const errors: string[] = [];
         const processor = await makeProcessor(state, {}, undefined, {
-            redisPort: (way.address() as net.AddressInfo).port,
+            redisPort: way.port,
             logger: {
                 ...silentLogger,
                 error: (...args: any[]) => errors.push(args.join(' '))
@@ -642,7 +897,7 @@ for (const written of [false, true])
         for (const rig of rigs) await redis.hSet(`${COIN}:balances`, rig, '1');
 
         await processor.runOnce();
-        assert.equal(breaks, false);
+        assert.equal(way.broke(), true);
         await redis.hIncrByFloat(`${COIN}:balances`, rigs[0], 1);
         await processor.runOnce();
         assert.equal(state.sent.length, 1);

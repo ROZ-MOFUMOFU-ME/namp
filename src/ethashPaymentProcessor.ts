@@ -24,8 +24,8 @@ import type { Logger } from './logUtil.ts';
  *     -> neither                                      -> ORPHAN
  *        shares return to the current round
  *
- * Credits are split over the round's shares and kept in wei (BigInt; a float
- * cannot hold wei), stored as decimal strings in <coin>:balances. Payouts
+ * Credits are split over the round's shares in wei (BigInt; a float cannot
+ * hold wei) and kept in coins, with 8 decimals, in <coin>:balances. Payouts
  * send eth_sendTransaction from the pool address — the node must hold that
  * key — optionally unlocking it first with personal_unlockAccount.
  */
@@ -233,13 +233,20 @@ function SetupForPool(
         blockDifficulty?: number;
     }
 
+    /** A block deep in the chain. A node without it cannot decide anything. */
+    async function chainBlock(height: number, full: boolean) {
+        const block = await rpc('eth_getBlockByNumber', [hex(height), full]);
+        if (!block) throw new Error(`the node has no block ${height}`);
+        return block;
+    }
+
     /** Decide what a matured candidate became on chain. */
     async function resolveCandidate(
         height: number,
         nonce: string
     ): Promise<Resolution> {
-        const block = await rpc('eth_getBlockByNumber', [hex(height), true]);
-        if (block && sameNonce(block.nonce, nonce)) {
+        const block = await chainBlock(height, true);
+        if (sameNonce(block.nonce, nonce)) {
             const reward = rewardWeiAt(height);
             const fees = await blockFeesWei(block);
             const uncleBonus =
@@ -251,18 +258,17 @@ function SetupForPool(
             };
         }
         for (let depth = 1; depth <= UNCLE_DEPTH; depth++) {
-            const host = await rpc('eth_getBlockByNumber', [
-                hex(height + depth),
-                false
-            ]).catch(() => null);
-            if (!host || !(host.uncles || []).length) continue;
-            for (let i = 0; i < host.uncles.length; i++) {
+            const host = await chainBlock(height + depth, false);
+            for (let i = 0; i < (host.uncles || []).length; i++) {
                 const uncle = await rpc('eth_getUncleByBlockNumberAndIndex', [
                     hex(height + depth),
                     hex(i)
-                ]).catch(() => null);
+                ]);
+                if (!uncle)
+                    throw new Error(
+                        `the node has no uncle ${i} of block ${height + depth}`
+                    );
                 if (
-                    uncle &&
                     sameNonce(uncle.nonce, nonce) &&
                     parseInt(uncle.number, 16) === height
                 ) {
@@ -308,45 +314,48 @@ function SetupForPool(
         return await redisClient.hGetAll(`${coin}:shares:round${height}`);
     }
 
-    /** Credit a resolved block's reward per the payment mode. */
-    async function creditRound(
+    /** The commands that credit a block's reward, per the payment mode. */
+    async function creditCommands(
         height: number,
         rewardWei: bigint,
         finderWorker: string,
         blockDifficulty: number
     ) {
-        const roundKey = `${coin}:shares:round${height}`;
-        const shares = await weightsForBlock(
+        let shares = await weightsForBlock(
             height,
             finderWorker,
             blockDifficulty
         );
+        if (!Object.keys(shares).length) {
+            logger.warning(
+                logSystem,
+                logComponent,
+                `Block ${height} has no shares on record: its reward goes to its finder, ${finderWorker}`
+            );
+            shares = finderWorker ? { [finderWorker]: 1 } : {};
+        }
+        const commands: Array<Array<string | number>> = [];
+        const credit = (worker: string, wei: bigint) => {
+            const amount = weiToCoins(wei);
+            if (amount > 0)
+                commands.push([
+                    'HINCRBYFLOAT',
+                    `${coin}:balances`,
+                    worker,
+                    amount
+                ]);
+        };
         // Fee first, miners split what is left.
         let minersWei = rewardWei;
         for (const recipient of feeRecipients) {
             const feeWei = percentOfWei(rewardWei, recipient.percent);
             if (feeWei <= 0n) continue;
             minersWei -= feeWei;
-            await redisClient.hIncrByFloat(
-                `${coin}:balances`,
-                recipient.address,
-                weiToCoins(feeWei)
-            );
+            credit(recipient.address, feeWei);
         }
-
         const split = splitReward(minersWei, shares);
-        for (const worker of Object.keys(split)) {
-            const amount = weiToCoins(split[worker]);
-            if (amount > 0) {
-                await redisClient.hIncrByFloat(
-                    `${coin}:balances`,
-                    worker,
-                    amount
-                );
-            }
-        }
-        await redisClient.del(roundKey);
-        await redisClient.del(`${coin}:shares:pplnsRound${height}`);
+        for (const worker of Object.keys(split)) credit(worker, split[worker]);
+        return commands;
     }
 
     /**
@@ -395,28 +404,126 @@ function SetupForPool(
         }
     }
 
-    /** Return an orphaned round's shares to the live round. */
-    async function requeueRound(height: number) {
-        const roundKey = `${coin}:shares:round${height}`;
-        const shares = await redisClient.hGetAll(roundKey);
-        for (const worker of Object.keys(shares)) {
-            await redisClient.hIncrByFloat(
-                `${coin}:shares:roundCurrent`,
-                worker,
-                Number(shares[worker])
-            );
+    /**
+     * Settle all of the pool's blocks at one height together, in one MULTI. A
+     * block and the uncles of its height share one round: each of them is split
+     * by those shares, and only then the round goes (or back into the live one,
+     * when all of them are orphans). Settled one by one, the second one found
+     * the shares gone, and its reward was credited to nobody.
+     */
+    async function settleHeight(height: number, entries: string[]) {
+        const blocks: Array<{
+            entry: string;
+            nonce: string;
+            finder: string;
+            resolution: Resolution;
+        }> = [];
+        for (const entry of entries) {
+            const [, nonce, , finder] = entry.split(':');
+            // one block, however often it is on record, is paid once
+            const twice = blocks.some((other) => sameNonce(other.nonce, nonce));
+            try {
+                blocks.push({
+                    entry,
+                    nonce,
+                    finder,
+                    resolution: twice
+                        ? { kind: 'kicked', rewardWei: 0n }
+                        : await resolveCandidate(height, nonce)
+                });
+            } catch (e: any) {
+                // Chain data is temporarily unanswerable; never decide on
+                // uncertainty — the height stays pending for next cycle.
+                logger.warning(
+                    logSystem,
+                    logComponent,
+                    `Could not resolve block ${height} yet: ${e?.message || e}`
+                );
+                return;
+            }
         }
-        await redisClient.del(roundKey);
-        await redisClient.del(`${coin}:shares:pplnsRound${height}`);
+
+        const good = blocks.filter((b) => b.resolution.kind === 'confirmed');
+        const roundKey = `${coin}:shares:round${height}`;
+        const commands: Array<Array<string | number>> = [];
+        for (const { finder, resolution } of good)
+            commands.push(
+                ...(await creditCommands(
+                    height,
+                    resolution.rewardWei,
+                    finder,
+                    resolution.blockDifficulty || 0
+                ))
+            );
+        if (!good.length) {
+            const shares = await redisClient.hGetAll(roundKey);
+            for (const worker of Object.keys(shares))
+                commands.push([
+                    'HINCRBYFLOAT',
+                    `${coin}:shares:roundCurrent`,
+                    worker,
+                    shares[worker]
+                ]);
+        }
+        commands.push(
+            ['DEL', roundKey, `${coin}:shares:pplnsRound${height}`],
+            ...recentConfirmedCommands(
+                coin,
+                good.map((b) => b.entry)
+            )
+        );
+        for (const { entry, resolution } of blocks)
+            commands.push(
+                ['SREM', `${coin}:blocksPending`, entry],
+                [
+                    'SADD',
+                    `${coin}:blocks${resolution.kind === 'confirmed' ? 'Confirmed' : 'Kicked'}`,
+                    entry
+                ],
+                ['HDEL', `${coin}:blocksPendingConfirms`, entry.split(':')[0]]
+            );
+        try {
+            await execCommands(redisClient, commands);
+        } catch (e: any) {
+            // Redis goes on after a command that it refuses (a balance that is
+            // no number): the height is settled, and the rest is for a human.
+            if (!e?.errorIndexes) throw e;
+            for (const i of e.errorIndexes)
+                logger.error(
+                    logSystem,
+                    logComponent,
+                    `Block ${height} is settled, but Redis refused ${commands[i].join(' ')}: ${e.replies[i]?.message}`
+                );
+        }
+
+        for (const { resolution } of blocks) {
+            if (resolution.kind === 'confirmed') {
+                cycle.matured++;
+                logger.special(
+                    logSystem,
+                    logComponent,
+                    `Block ${height} matured: ${weiToCoins(resolution.rewardWei)} ${
+                        poolOptions.coin.symbol
+                    } credited over its round`
+                );
+            } else {
+                cycle.orphaned++;
+                logger.warning(
+                    logSystem,
+                    logComponent,
+                    `Block ${height} was orphaned${good.length ? '' : '; its shares return to the current round'}`
+                );
+            }
+        }
     }
 
     async function processPendingBlocks(currentHeight: number) {
         const pending = await redisClient.sMembers(`${coin}:blocksPending`);
         cycle.pending = pending.length;
         await refreshImmature(pending, currentHeight);
+        const matured = new Map<number, string[]>();
         for (const entry of pending) {
-            const [blockHash, nonce, heightRaw, finderWorker] =
-                entry.split(':');
+            const [blockHash, , heightRaw] = entry.split(':');
             const height = parseInt(heightRaw, 10);
             if (!Number.isFinite(height)) continue;
 
@@ -430,57 +537,10 @@ function SetupForPool(
                 );
                 continue;
             }
-
-            let resolution: Resolution;
-            try {
-                resolution = await resolveCandidate(height, nonce);
-            } catch (e: any) {
-                // Chain data is temporarily unanswerable; never decide on
-                // uncertainty — the candidate stays pending for next cycle.
-                logger.warning(
-                    logSystem,
-                    logComponent,
-                    `Could not resolve block ${height} yet: ${e?.message || e}`
-                );
-                continue;
-            }
-
-            if (resolution.kind === 'confirmed') {
-                await creditRound(
-                    height,
-                    resolution.rewardWei,
-                    finderWorker,
-                    resolution.blockDifficulty || 0
-                );
-                cycle.matured++;
-                logger.special(
-                    logSystem,
-                    logComponent,
-                    `Block ${height} matured: ${weiToCoins(resolution.rewardWei)} ${
-                        poolOptions.coin.symbol
-                    } credited over its round`
-                );
-            } else {
-                cycle.orphaned++;
-                await requeueRound(height);
-                logger.warning(
-                    logSystem,
-                    logComponent,
-                    `Block ${height} was orphaned; its shares return to the current round`
-                );
-            }
-            await redisClient.sRem(`${coin}:blocksPending`, entry);
-            await redisClient.sAdd(
-                `${coin}:blocks${resolution.kind === 'confirmed' ? 'Confirmed' : 'Kicked'}`,
-                entry
-            );
-            if (resolution.kind === 'confirmed')
-                await execCommands(
-                    redisClient,
-                    recentConfirmedCommands(coin, [entry])
-                );
-            await redisClient.hDel(`${coin}:blocksPendingConfirms`, blockHash);
+            matured.set(height, [...(matured.get(height) || []), entry]);
         }
+        for (const [height, entries] of matured)
+            await settleHeight(height, entries);
     }
 
     /** Counters for the per-cycle summary. */

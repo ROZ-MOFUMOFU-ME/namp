@@ -109,6 +109,17 @@ generated commit list, this file the summary.
   as on the other pools. A wallet that its rigs spell in two ways (`0xAbC…`,
   `0xabc…`) is paid as one, and a balance that is no number is refused, not paid
   in every run.
+- Ethash: two blocks of one height are both credited. A block and the uncles
+  that the pool has at its height share one round; the first one settled took
+  the round's shares with it, and the reward of every other one (less the pool
+  fee) was credited to nobody and stayed in the pool's wallet. The same when
+  one of them was an orphan and its round went back first. A height is now
+  settled as a whole, once all of its blocks are decided, and written to Redis
+  in one `MULTI`. A block without any shares on record is credited to its
+  finder, and the log says so. To see whether a pool has had such blocks: the
+  heights with a block in `<coin>:blocksConfirmed` and another one there or in
+  `<coin>:blocksKicked`. And a node that cannot answer while an uncle is looked
+  up makes the height wait: until now the uncle was taken for an orphan.
 - With several daemons, a block that a daemon calls `duplicate` (it has it
   already, from another daemon over P2P) is looked up with `getblock`, like an
   `inconclusive` one, and no longer dropped as rejected. With one daemon it is
