@@ -220,7 +220,7 @@ Donations for development are greatly appreciated!
 - NUKO: 0xa79bde46faab3c40632604728e9f2165b052581c
 - KOTO: k1FTuimwDJ8oo3x23cEBLxovxw5Cqq2U1HK
 - SUSU: SeXbMBaax7NgnTEFEMxin5ycXy9r9CDBot
-- MONA: MLEqE3vi11j4ZguMjkvMn5rUtze6kXbAzQ
+- MONA: mona1qtyk2cl89wz3kl4kqa2jjku7948phqhcqt80g4z
 - BELL: BCVicYRSqKKt1ynJKPrXHA46hUWLrbjR49
 - SUGAR: sugar1qtwqle9lrr753kxuzqqsh3hv28jl07e3mntx78n
 - VIPS: VFixsia2EstV4uEEigUXUrknDGsFeWyNhE

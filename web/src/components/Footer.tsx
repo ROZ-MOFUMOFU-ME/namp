@@ -49,7 +49,7 @@ export default function Footer() {
                     <i className="fab fa-ethereum fa-fw" /> ETC:
                     0xc664a0416c23b1b13a18e86cb5fdd1007be375ae&nbsp;&nbsp;
                     <i className="fas fa-cat fa-fw" /> MONA:
-                    MLEqE3vi11j4ZguMjkvMn5rUtze6kXbAzQ
+                    mona1qtyk2cl89wz3kl4kqa2jjku7948phqhcqt80g4z
                 </div>
 
                 <div className="mt-2.5 text-xs leading-[1.9]">
