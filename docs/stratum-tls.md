@@ -12,7 +12,7 @@ an HTTP reverse proxy, so the pool process performs the TLS itself.
 
 **Most miners do not support encrypted pool connections.** The common cpuminer / ccminer
 builds only speak plaintext `stratum+tcp://` and plaintext `http://` getwork; very few
-support `stratum+ssl://` (a.k.a. `stratum+tcps://`) or `https://` getwork. If you set
+support `stratum+tcps://` (some also call it `stratum+ssl://`) or `https://` getwork. If you set
 `tls: true` on a port, **miners without TLS support cannot connect to it at all.**
 
 So in practice:
@@ -127,8 +127,10 @@ A healthy stratum TLS port reports e.g. `TLSv1.3, Cipher is TLS_AES_256_GCM_SHA3
 
 ## Miner connection
 
-- **stratum + TLS:** connect with `stratum+ssl://POOL_HOST:PORT` (or the miner's `--tls`
-  option), e.g. `cpuminer -o stratum+ssl://pool.example.com:3031 -u WALLET.worker -p x`.
+- **stratum + TLS:** connect with `stratum+tcps://POOL_HOST:PORT`, which is what the Getting
+  Started page shows for a TLS port, e.g.
+  `cpuminer -o stratum+tcps://pool.example.com:3031 -u WALLET.worker -p x`. Some miners want
+  `stratum+ssl://` instead, or a `--tls` option.
 - **getwork + TLS:** `-o https://POOL_HOST:PORT`, e.g.
   `ccminer-x64 -a html -o https://pool.example.com:3336 -u WALLET.worker -p x`.
 

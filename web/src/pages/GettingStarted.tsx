@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { useQuery } from '@tanstack/react-query';
 import { getConfig } from '../api/client.ts';
 import type { AppConfig, AppConfigPool, AppConfigPort } from '../api/types.ts';
-import { toNum } from '../lib/format.ts';
+import { stratumUrl, toNum } from '../lib/format.ts';
 
 const code =
     'whitespace-nowrap rounded bg-black/5 dark:bg-white/5 px-1.5 py-0.5';
@@ -196,8 +196,11 @@ export default function GettingStarted() {
                                                         </code>
                                                     ) : (
                                                         <code className={code}>
-                                                            stratum+tcp://
-                                                            {host}:{port}
+                                                            {stratumUrl(
+                                                                host,
+                                                                port,
+                                                                p.tls
+                                                            )}
                                                         </code>
                                                     )}
                                                 </td>
@@ -366,7 +369,7 @@ export default function GettingStarted() {
                                         <td>{s.algorithm ?? 'unknown'}</td>
                                         <td>
                                             <code className={code}>
-                                                stratum+tcp://{host}:{s.port}
+                                                {stratumUrl(host, s.port)}
                                             </code>
                                         </td>
                                         <td className="text-right">

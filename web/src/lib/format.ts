@@ -139,6 +139,17 @@ export function explorerUrl(
         : template + value;
 }
 
+// What a miner is given for a stratum port. A port that speaks TLS needs a
+// scheme that says so: with stratum+tcp:// a miner connects in plaintext, and
+// the port hangs up.
+export function stratumUrl(
+    host: string,
+    port: number | string | undefined,
+    tls?: boolean
+): string {
+    return `${tls ? 'stratum+tcps' : 'stratum+tcp'}://${host}:${port}`;
+}
+
 // A phone is narrower than stratum+tcp://host:port. Let an address in <code>
 // break after its scheme, not inside the host name. The HTML is an operator's
 // (config.json): its tags, quoted attributes included, are stepped over whole

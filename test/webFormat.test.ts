@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { breakAfterScheme } from '../web/src/lib/format.ts';
+import { breakAfterScheme, stratumUrl } from '../web/src/lib/format.ts';
 
 /*
  * The operator's HTML on the home page (config.json website.branding.home).
@@ -25,6 +25,21 @@ test('every address of a <code>, also one inside a link there', () => {
             "<CODE>a://b c://d</CODE> e://f <code><a href='https://g/'>https://g/</a></code>"
         ),
         "<CODE>a://<wbr>b c://<wbr>d</CODE> e://f <code><a href='https://g/'>https://<wbr>g/</a></code>"
+    );
+});
+
+test('a stratum port with TLS has a scheme of its own', () => {
+    assert.equal(
+        stratumUrl('pool.example', 3311),
+        'stratum+tcp://pool.example:3311'
+    );
+    assert.equal(
+        stratumUrl('pool.example', '3312', false),
+        'stratum+tcp://pool.example:3312'
+    );
+    assert.equal(
+        stratumUrl('pool.example', '3316', true),
+        'stratum+tcps://pool.example:3316'
     );
 });
 

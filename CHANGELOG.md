@@ -253,6 +253,9 @@ generated commit list, this file the summary.
   lay over the legend. Below 360 pixels the two charts at the top of the
   statistics page stuck out too. An address in `<code>` breaks after
   `stratum+tcp://`.
+- Getting Started shows a stratum port with TLS as `stratum+tcps://`. It
+  said `stratum+tcp://`, with which a miner connects in plaintext and is
+  cut off.
 - The web UI's "Pool wallet balance" label is translated in the 14
   languages that showed it in English, and the menu button's label exists
   in all 20. A test keeps the table complete: same keys and placeholders
