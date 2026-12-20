@@ -273,7 +273,9 @@ async function seedPendingBlock(
 }
 
 before(async () => {
-    redis = createClient({ socket: { host: HOST, port: PORT } });
+    redis = createClient({
+        socket: { host: HOST, port: PORT, reconnectStrategy: false }
+    });
     redis.on('error', () => {});
     try {
         await redis.connect();

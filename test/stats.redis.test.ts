@@ -52,7 +52,7 @@ async function clearOwnKeys() {
 
 before(async () => {
     redis = createClient({
-        socket: { host: HOST, port: PORT, connectTimeout: 500 }
+        socket: { host: HOST, port: PORT, reconnectStrategy: false }
     });
     redis.on('error', () => {});
     try {
