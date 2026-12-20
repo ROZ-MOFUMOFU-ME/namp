@@ -153,8 +153,14 @@ export default function (this: any, logger: Logger) {
             hset.push(s, JSON.stringify(rows[s]));
         });
         try {
+            // A coin that is no longer followed leaves, or the site would show
+            // its last price for good.
+            const gone = (await redis.hKeys('priceFeed:prices')).filter(
+                (s) => !symbols.includes(s)
+            );
             await execCommands(redis, [
                 hset,
+                ...(gone.length ? [['hdel', 'priceFeed:prices', ...gone]] : []),
                 ['set', 'priceFeed:lastUpdated', String(now)]
             ]);
         } catch (e: any) {
@@ -210,4 +216,8 @@ export default function (this: any, logger: Logger) {
     this._timer = setInterval(function () {
         _this.update();
     }, updateInterval);
+    this.stop = function () {
+        clearInterval(_this._timer);
+        redis.destroy();
+    };
 }
