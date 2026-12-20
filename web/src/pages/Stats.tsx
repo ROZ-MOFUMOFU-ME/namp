@@ -53,7 +53,7 @@ function Row({
     value: ReactNode;
 }) {
     return (
-        <div className="whitespace-nowrap py-0.5 text-sm">
+        <div className="wrap-break-word py-0.5 text-sm">
             <i className={`fas ${icon} fa-fw text-muted`} />{' '}
             <span className="text-muted">{label}:</span>{' '}
             <span className="font-medium">{value}</span>
@@ -123,7 +123,7 @@ function PoolBlocks({
                     )}
                     <span className="ml-auto">{status}</span>
                 </div>
-                <div className="mt-1">
+                <div className="mt-1 wrap-break-word">
                     <i className="fas fa-gavel fa-fw text-muted" />{' '}
                     <span className="text-muted">{t('stats_mined_by')}</span>{' '}
                     <Link to={`/workers/${b.worker.split('.')[0]}`}>
@@ -191,7 +191,7 @@ function FindersPie({ pool }: { pool: PoolEntry }) {
                             data={data}
                             dataKey="value"
                             nameKey="name"
-                            outerRadius={120}
+                            outerRadius="80%"
                             label={(e: any) => String(e.name).slice(0, 8)}
                         >
                             {data.map((_, i) => (
@@ -202,7 +202,8 @@ function FindersPie({ pool }: { pool: PoolEntry }) {
                             ))}
                         </Pie>
                         <Tooltip />
-                        <Legend />
+                        {/* worker names are addresses: no space to break at */}
+                        <Legend labelStyle={{ overflowWrap: 'anywhere' }} />
                     </PieChart>
                 </ResponsiveContainer>
             </div>
@@ -240,7 +241,7 @@ export default function Stats() {
         <div>
             <h1 className="page-title">{t('stats_title')}</h1>
 
-            <div className="grid gap-4 [grid-template-columns:repeat(auto-fit,minmax(320px,1fr))]">
+            <div className="grid gap-4 [grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr))]">
                 <div className="card">
                     <div className="mb-2 text-center font-semibold">
                         {t('stats_historical_hashrate')}

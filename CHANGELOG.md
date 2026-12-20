@@ -246,6 +246,13 @@ generated commit list, this file the summary.
   takes one again; a found block is written to `unrecorded-blocks/` before
   Redis, recorded from there after a restart, and never recorded twice. See
   [When Redis is unreachable](docs/guide.md#when-redis-is-unreachable).
+- The home and statistics pages fit a phone. A stratum address in the
+  operator's HTML, the daemon's version, a block finder and the legend of
+  the finders chart (both are miner addresses) did not break, and made the
+  whole page wider than the screen; the chart's circle had a fixed size and
+  lay over the legend. Below 360 pixels the two charts at the top of the
+  statistics page stuck out too. An address in `<code>` breaks after
+  `stratum+tcp://`.
 - The web UI's "Pool wallet balance" label is translated in the 14
   languages that showed it in English, and the menu button's label exists
   in all 20. A test keeps the table complete: same keys and placeholders

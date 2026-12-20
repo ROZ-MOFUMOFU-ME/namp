@@ -2,7 +2,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { useLiveStats } from '../api/useLiveStats.tsx';
 import { getAnnouncement, getConfig } from '../api/client.ts';
-import { readableHashRateString } from '../lib/format.ts';
+import { breakAfterScheme, readableHashRateString } from '../lib/format.ts';
 import ServersSection from '../components/ServersSection.tsx';
 
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
@@ -135,8 +135,10 @@ export default function Home() {
                             )}
                             {/* Operator HTML from config.json (trusted source). */}
                             <div
-                                className="leading-relaxed [&_a]:text-white [&_a]:underline [&_code]:rounded [&_code]:bg-white/20 [&_code]:px-1.5 [&_code]:py-0.5 [&_h2]:mb-2 [&_h2]:mt-3 [&_h2]:text-lg [&_h2]:font-bold [&_h3]:mb-1 [&_h3]:mt-2 [&_h3]:font-semibold [&_li]:my-1 [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-6 [&_p]:my-2 [&_pre]:my-2 [&_pre]:overflow-x-auto [&_pre]:rounded [&_pre]:bg-white/10 [&_pre]:p-3 [&_table]:my-2 [&_td]:border [&_td]:border-white/30 [&_td]:px-2 [&_td]:py-1 [&_th]:border [&_th]:border-white/30 [&_th]:px-2 [&_th]:py-1 [&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-6"
-                                dangerouslySetInnerHTML={{ __html: s.html }}
+                                className="wrap-break-word leading-relaxed [&_a]:text-white [&_a]:underline [&_code]:rounded [&_code]:bg-white/20 [&_code]:px-1.5 [&_code]:py-0.5 [&_h2]:mb-2 [&_h2]:mt-3 [&_h2]:text-lg [&_h2]:font-bold [&_h3]:mb-1 [&_h3]:mt-2 [&_h3]:font-semibold [&_li]:my-1 [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-6 [&_p]:my-2 [&_pre]:my-2 [&_pre]:overflow-x-auto [&_pre]:rounded [&_pre]:bg-white/10 [&_pre]:p-3 [&_table]:my-2 [&_td]:border [&_td]:border-white/30 [&_td]:px-2 [&_td]:py-1 [&_th]:border [&_th]:border-white/30 [&_th]:px-2 [&_th]:py-1 [&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-6"
+                                dangerouslySetInnerHTML={{
+                                    __html: breakAfterScheme(s.html)
+                                }}
                             />
                         </section>
                     ))}
@@ -145,7 +147,7 @@ export default function Home() {
 
             {servers && <ServersSection servers={servers} />}
 
-            <div className="grid gap-5 [grid-template-columns:repeat(auto-fit,minmax(300px,1fr))]">
+            <div className="grid gap-5 [grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr))]">
                 <section className="rounded-xl bg-accent2 px-5 py-4 text-white">
                     <div className="mb-3 text-xl font-bold">
                         {t('home_global_stats')}

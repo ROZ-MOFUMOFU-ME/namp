@@ -138,3 +138,21 @@ export function explorerUrl(
         ? template.replace(/\{[^}]*\}/, value)
         : template + value;
 }
+
+// A phone is narrower than stratum+tcp://host:port. Let an address in <code>
+// break after its scheme, not inside the host name. The HTML is an operator's
+// (config.json): its tags, quoted attributes included, are stepped over whole
+// and stay as they are.
+export function breakAfterScheme(html: string): string {
+    let inCode = false;
+    return html.replace(
+        /<(?:"[^"]*"|'[^']*'|[^"'>])*>|[^<]+/g,
+        (part: string) => {
+            const code = /^<(\/?)code[\s>]/i.exec(part);
+            if (code) inCode = code[1] === '';
+            return inCode && part[0] !== '<'
+                ? part.replaceAll('://', '://<wbr>')
+                : part;
+        }
+    );
+}
