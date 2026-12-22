@@ -32,7 +32,7 @@
         "_comment_accountPassword": "Keystore password for personal_unlockAccount before each payout run.",
         "accountPassword": ""
     },
-    "_comment_ports": "diff is the share difficulty in hashes (ethash difficulty 1 = 1 hash). Size fixed-diff ports at rig hashrate x target seconds per share: a 60 MH/s GPU at ~4s/share wants ~250000000. varDiff retargets each miner toward targetTime seconds per share within [minDiff, maxDiff]. A diff above the network difficulty is capped at it (the pool warns at startup): size ports for the chain you serve.",
+    "_comment_ports": "diff is the share difficulty in hashes (ethash difficulty 1 = 1 hash). Size fixed-diff ports at rig hashrate x target seconds per share: a 60 MH/s GPU at ~4s/share wants ~250000000. varDiff retargets each miner toward targetTime seconds per share within [minDiff, maxDiff]. Both are for miners that speak EthereumStratum/1.0.0; eth-proxy ones have the lowest diff of all ports, see docs/ethash.md. A diff above the network difficulty is capped at it (the pool warns at startup): size ports for the chain you serve.",
     "ports": {
         "8001": {
             "diff": 100000000,
@@ -46,7 +46,7 @@
         },
         "8002": {
             "diff": 4000000000,
-            "_comment": "Fixed high-difficulty port for large rigs / NiceHash-style renters."
+            "_comment": "Fixed high-difficulty port for large rigs. NiceHash wants at least 8600000000."
         }
     },
     "_comment_banning": "Same policy as the Bitcoin-family stratum: after checkThreshold shares, an IP whose invalid share percentage exceeds invalidPercent is banned for `time` seconds.",

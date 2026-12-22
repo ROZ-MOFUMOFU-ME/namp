@@ -6,6 +6,7 @@ import {
     execCommands,
     sendRawCommand
 } from './redisUtil.ts';
+import { extraNonceKey } from './extraNonces.ts';
 import type { Logger } from './logUtil.ts';
 
 /*
@@ -59,9 +60,11 @@ const SOLUTIONS_TTL_S = 60 * 60;
  *
  * - The share commands (ARGV[1]) belong to the solution ARGV[3] of a work, and
  *   run when the work's set (KEYS[1]) does not hold it yet. An Ethash solution
- *   is good at every process of the pool: there is no extranonce to tie it to
- *   one connection, and nodes that mine to the same address hand out the same
- *   header, so a miner could send one solution to each server.
+ *   is good at every process of the pool: nodes that mine to the same address
+ *   hand out the same header, so a miner could send one solution to each
+ *   server. They do not run either when the extranonce that the nonce begins
+ *   with (KEYS[3]) is held by another connection than the one it came in
+ *   through (ARGV[6], empty for eth-proxy; see ethashStratum.ts).
  * - The block commands (ARGV[2]) run unless the block has its mark (KEYS[2]).
  *
  * The commands run as in MULTI, where one failing command does not stop the
@@ -71,7 +74,8 @@ const SOLUTIONS_TTL_S = 60 * 60;
  * blocks pays: the round that the first one closed stays, and the shares since
  * then count for the next round. The commands are decoded before anything is
  * written. Returns {share, block, errors of failed commands...}: 1 when this
- * run did it, 0 for a repeat or when there was nothing to do.
+ * run did it, 0 for a repeat or when there was nothing to do, and for the share
+ * 2 when its nonce belongs to another connection.
  */
 const COUNT_ONCE_SCRIPT = `
 local share, block = cjson.decode(ARGV[1]), cjson.decode(ARGV[2])
@@ -86,7 +90,10 @@ local function run(commands)
         end
     end
 end
-if ARGV[3] ~= '' then
+local owner = redis.call('GET', KEYS[3])
+if owner and owner ~= ARGV[6] then
+    result[1] = 2
+elseif ARGV[3] ~= '' then
     result[1] = redis.call('SADD', KEYS[1], ARGV[3])
     redis.call('EXPIRE', KEYS[1], ARGV[4])
     if result[1] == 1 then run(share) end
@@ -98,6 +105,7 @@ if #block > 0 and redis.call('EXISTS', KEYS[2]) == 0 then
 end
 return result
 `;
+const OF_ANOTHER = 'its nonce begins with the extranonce of another connection';
 
 /** Timings and the journal directory, for tests. */
 export interface ShareProcessorInternals {
@@ -346,21 +354,30 @@ export default function (
 
     function countOnce(
         share: Array<Array<string | number>>,
-        solution: { work: string; nonce: string } | undefined,
+        solution:
+            | {
+                  work: string;
+                  nonce: string;
+                  extraNonce?: string;
+                  owner?: string;
+              }
+            | undefined,
         block: Array<Array<string | number>>,
         blockHash: string
     ) {
         return sendRawCommand(connection, [
             'EVAL',
             COUNT_ONCE_SCRIPT,
-            '2',
+            '3',
             `${coin}:solutions:${solution ? solution.work : ''}`,
             `${coin}:recordedBlock:${blockHash}`,
+            extraNonceKey(coin, solution?.extraNonce ?? ''),
             JSON.stringify(asText(share)),
             JSON.stringify(asText(block)),
             solution ? solution.nonce : '',
             String(SOLUTIONS_TTL_S),
-            String(RECORDED_MARK_TTL_S)
+            String(RECORDED_MARK_TTL_S),
+            solution?.owner ?? ''
         ]) as Promise<unknown> as Promise<[number, number, ...string[]]>;
     }
 
@@ -371,13 +388,21 @@ export default function (
             record.commands,
             record.blockHash
         )
-            .then(function ([, recorded, ...errors]) {
+            .then(function ([counted, recorded, ...errors]) {
                 if (errors.length) {
                     logger.error(
                         logSystem,
                         logComponent,
                         logSubCat,
                         `Recording block ${record.height} had errors: ${errors.join('; ')}`
+                    );
+                }
+                if (counted === 2) {
+                    logger.debug(
+                        logSystem,
+                        logComponent,
+                        logSubCat,
+                        `The share of block ${record.height} not counted: ${OF_ANOTHER}`
                     );
                 }
                 if (isRetry && recorded === 1) {
@@ -520,7 +545,11 @@ export default function (
                         logSystem,
                         logComponent,
                         logSubCat,
-                        `Share by ${shareData.worker} [${shareData.ip}] not counted: the pool has counted the same solution before`
+                        `Share by ${shareData.worker} [${shareData.ip}] not counted: ${
+                            counted === 2
+                                ? OF_ANOTHER
+                                : 'the pool has counted the same solution before'
+                        }`
                     );
                 }
             })

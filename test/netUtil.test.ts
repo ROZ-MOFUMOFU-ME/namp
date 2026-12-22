@@ -4,6 +4,7 @@ import events from 'node:events';
 import net from 'node:net';
 
 import { listenDualStack, normalizeIp } from '../src/netUtil.ts';
+import { until } from './helpers/mockNetwork.ts';
 
 /*
  * Dual-stack listening. The production pool bound 0.0.0.0 while its hostname
@@ -92,6 +93,7 @@ test('any other listen error is reported once and not retried', async () => {
         () => listening++,
         (e) => errors.push(e)
     );
+    await until('the error', () => errors.length);
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(server.binds.length, 1);
     assert.equal(listening, 0);

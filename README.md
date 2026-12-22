@@ -24,7 +24,8 @@ Mining Portal) lineage.
   BLAKE3, Radiant's sha512/256d, vipstar and more) on the classic stratum
   pipeline, plus the **Ethash family** —
   Ethereum, Ethereum Classic (Etchash) and VirBiCoin — with its own work
-  model, eth-proxy stratum dialect and chain-side payment processing.
+  model, stratum dialects (EthereumStratum/1.0.0 and eth-proxy) and
+  chain-side payment processing.
 - **10 payment schemes.** prop, pplnt, pplns, solo, pps, dpps, fpps, ppsplus,
   smpps, esmpps — see [docs/payment-schemes.md](docs/payment-schemes.md).
   Ethash pools support prop, solo and pplns.

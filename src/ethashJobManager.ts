@@ -1,6 +1,8 @@
 import events from 'events';
 import { createRequire } from 'node:module';
 
+import { extraNonceOf } from './extraNonces.ts';
+
 const require = createRequire(import.meta.url);
 const multiHashing = require('../native/index.cjs');
 
@@ -21,12 +23,16 @@ const multiHashing = require('../native/index.cjs');
  * cache-backed one (about 2 ms), which proves that the mix came from the DAG.
  * That proof is not for block candidates only: one can invent mixes until the
  * keccak clears the boundary, with no Ethash done at all, and such a share
- * must not be credited.
+ * must not be credited. A miner that speaks EthereumStratum sends no mix: then
+ * the pool computes it, in the same 2 ms.
  */
 
 /** Ethash epoch length; Etchash (ECIP-1099) halves the DAG growth by doubling it. */
 export const DEFAULT_EPOCH_LENGTH = 30000;
 export const ETCHASH_EPOCH_LENGTH = 60000;
+
+/** How many works can be solved: the current one and those before it. */
+export const WORK_WINDOW = 8;
 
 const MAX_TARGET = (1n << 256n) - 1n;
 
@@ -120,7 +126,7 @@ export function shareTargetFor(
  * `npm run rebuild:native` (a plain `git pull` does not rebuild it).
  */
 export function missingEthashNativeExports(): string[] {
-    return ['ethash_verify_final', 'ethash_verify'].filter(
+    return ['ethash_verify_final', 'ethash_verify', 'ethash_hash'].filter(
         (name) => typeof (multiHashing as any)[name] !== 'function'
     );
 }
@@ -163,7 +169,7 @@ class EthashJobManager extends events.EventEmitter {
         // work here rejected every submission that crossed a rotation — including
         // block solutions, which is fatal for a pool. So recent works stay
         // acceptable, each with its own duplicate ledger.
-        const maxWorkWindow = options.maxWorkWindow || 8;
+        const maxWorkWindow = options.maxWorkWindow || WORK_WINDOW;
         const works = new Map<
             string,
             EthashWork & { submissions: Set<string> }
@@ -222,14 +228,16 @@ class EthashJobManager extends events.EventEmitter {
          * (capped at the network boundary, see shareTargetFor).
          *
          * Returns { error } on rejection, or { valid: true, isBlockCandidate,
-         * difficulty, solution } — the caller submits candidates with
+         * mixHash, difficulty, solution } — the caller submits candidates with
          * eth_submitWork and credits the share at `difficulty`, once for each
          * `solution`.
          */
         this.processShare = function (share: {
             headerHash: string;
             nonce: string;
-            mixHash: string;
+            /** With EthereumStratum: whose the extranonce is, and no mix. */
+            extraNonceOwner?: string;
+            mixHash?: string;
             difficulty: number;
             worker?: string;
         }) {
@@ -243,11 +251,12 @@ class EthashJobManager extends events.EventEmitter {
             const isStale = work !== _this.currentWork;
 
             let header: Buffer;
-            let mix: Buffer;
+            let given: Buffer | undefined;
             let nonce: Buffer;
             try {
                 header = hash256(share.headerHash, 'header hash');
-                mix = hash256(share.mixHash, 'mix hash');
+                if (share.mixHash !== undefined)
+                    given = hash256(share.mixHash, 'mix hash');
                 nonce = nonceBuffer(share.nonce);
             } catch (e: any) {
                 return { error: [20, e.message] };
@@ -256,10 +265,18 @@ class EthashJobManager extends events.EventEmitter {
             // The values, not the text: a hex number has many spellings. The
             // ledger here is this process's; shareProcessor.ts checks the
             // solution again for the whole pool before it is counted.
-            const key = `${nonce.toString('hex')}:${mix.toString('hex')}`;
+            const key = `${nonce.toString('hex')}:${given?.toString('hex')}`;
             if (work.submissions.has(key))
                 return { error: [22, 'duplicate share'] };
             work.submissions.add(key);
+
+            const epoch = epochOf(work.height, epochLength);
+            const seedEpoch = seedEpochOf(work.height, epochLength);
+            const mix: Buffer =
+                given ||
+                multiHashing
+                    .ethash_hash(header, nonce, epoch, seedEpoch)
+                    .subarray(32);
 
             const target = shareTargetFor(share.difficulty, work);
             if (
@@ -273,13 +290,14 @@ class EthashJobManager extends events.EventEmitter {
                 return { error: [23, 'low difficulty share'] };
             }
             if (
+                given &&
                 !multiHashing.ethash_verify(
                     header,
                     mix,
                     nonce,
                     target.boundary,
-                    epochOf(work.height, epochLength),
-                    seedEpochOf(work.height, epochLength)
+                    epoch,
+                    seedEpoch
                 )
             ) {
                 return { error: [23, 'mix hash does not match the DAG'] };
@@ -296,6 +314,7 @@ class EthashJobManager extends events.EventEmitter {
                 );
             }
 
+            const mixHash = '0x' + mix.toString('hex');
             const networkBoundary = hash256(work.boundary, 'network boundary');
             const isBlockCandidate = multiHashing.ethash_verify_final(
                 header,
@@ -309,7 +328,7 @@ class EthashJobManager extends events.EventEmitter {
                 height: work.height,
                 headerHash: work.headerHash,
                 nonce: share.nonce,
-                mixHash: share.mixHash,
+                mixHash,
                 difficulty: target.difficulty,
                 shareDiff,
                 isStale,
@@ -322,11 +341,17 @@ class EthashJobManager extends events.EventEmitter {
                 isStale,
                 shareDiff,
                 work,
+                mixHash,
                 // what the share proves, once for the pool: the mix follows
                 // from these two, or the check above had failed
                 solution: {
                     work: header.toString('hex'),
-                    nonce: nonce.toString('hex')
+                    nonce: nonce.toString('hex'),
+                    // and it counts if this is nobody's, or its connection's own
+                    extraNonce: extraNonceOf(
+                        Buffer.from(nonce).reverse().toString('hex')
+                    ),
+                    owner: share.extraNonceOwner ?? ''
                 },
                 difficulty: target.difficulty
             };

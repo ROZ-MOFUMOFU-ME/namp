@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createClient } from 'redis';
 
+import { createExtraNonces } from '../src/extraNonces.ts';
 import ShareProcessor from '../src/shareProcessor.ts';
 
 /*
@@ -351,10 +352,10 @@ test('PPS buffers each share for the per-share payout', async (t) => {
 });
 
 /*
- * An Ethash solution is good at every server of a pool (the same header, no
- * extranonce), so it is counted by what it is, not by where it came in. A
- * server's node may refuse the block that another's accepts: the share and the
- * block are counted once each, whatever comes first.
+ * An Ethash solution is good at every server of a pool (the same header), so
+ * it is counted by what it is, not by where it came in. A server's node may
+ * refuse the block that another's accepts: the share and the block are counted
+ * once each, whatever comes first.
  */
 
 const RIG = 'MinerAddress.rig1';
@@ -422,6 +423,92 @@ for (const [name, answers] of Object.entries({
         assert.equal(await redis.zCard(`${COIN}:hashrate`), 1);
         await until(() => journalFiles().length === 0);
     });
+
+test('a solution that belongs to a connection counts through that one only', async (t) => {
+    if (!available) return t.skip(`no Redis on ${HOST}:${PORT}`);
+
+    const [here, there] = [makeProcessor(), makeProcessor()];
+    const { extraNonce, owner } = await createExtraNonces(
+        here.connection,
+        COIN
+    )('a/1');
+    const share = async (nonce: string, by: any = {}, block = false) => {
+        there.handleShare(
+            true,
+            block,
+            solved('h1', nonce, {
+                solution: { work: 'h1', nonce, extraNonce, ...by },
+                ...(!block && { blockHash: undefined })
+            })
+        );
+        await written(there);
+        return credited();
+    };
+    // By eth-proxy, and by a connection that had it before a failover of Redis.
+    for (const by of [{ owner: '' }, { owner: 'another' }, {}])
+        assert.deepEqual(await share('n1', by), [null, null]);
+    assert.equal(await redis.exists(`${COIN}:hashrate`), 0);
+    // It is not used up by that.
+    assert.deepEqual(await share('n1', { owner }), [null, '16']);
+    assert.deepEqual(await share('n1', { owner }), [null, '16']);
+    // No connection has this one.
+    for (const by of [{ owner: '' }, { owner }])
+        await share(`n2 ${by.owner}`, { extraNonce: 'ffffff', ...by });
+    assert.deepEqual(await credited(), [null, '48']);
+
+    // A block is a block.
+    assert.deepEqual(await share('n3', { owner: '' }, true), ['48', null]);
+    assert.equal(await redis.sCard(`${COIN}:blocksPending`), 1);
+    assert.equal(await redis.hGet(`${COIN}:stats`, 'validBlocks'), '1');
+    assert.equal(await redis.hGet(`${COIN}:stats`, 'validShares'), '3');
+});
+
+test('no two connections of a pool have the same extranonce', async (t) => {
+    if (!available) return t.skip(`no Redis on ${HOST}:${PORT}`);
+
+    const pools = [makeProcessor(), makeProcessor()].map(({ connection }) =>
+        createExtraNonces(connection, COIN)
+    );
+    const take = (agent: string, count: number) =>
+        Promise.all(
+            Array.from({ length: count }, (_, i) => pools[i % 2](agent))
+        );
+    // NiceHash has 4096 of its own: 300 at random would hardly all differ.
+    const short = await take('NiceHash/1.0.0', 300);
+    const long = await take('ethminer/0.19.0', 300);
+    const all = [...short, ...long].map(({ extraNonce }) => extraNonce);
+    assert.ok(all.slice(0, 300).every((e) => /^f[0-9a-f]{3}$/.test(e)));
+    assert.ok(all.slice(300).every((e) => /^[0-9a-e][0-9a-f]{5}$/.test(e)));
+    assert.equal(new Set(all).size, 600);
+
+    // They outlast the connection, and one that Redis has lost comes back,
+    // if no one else has it by then.
+    const [{ extraNonce, keep }] = long;
+    const key = `${COIN}:extraNonce:${extraNonce}`;
+    const isHeld = async () => {
+        const seconds = await redis.ttl(key);
+        assert.ok(seconds > 590 && seconds <= 600, `${seconds} s`);
+    };
+    await isHeld();
+    await redis.expire(key, 100);
+    assert.equal(await keep(), true);
+    await isHeld();
+    await redis.del(key);
+    assert.equal(await keep(), true);
+    await isHeld();
+    await redis.set(key, 'another', { EX: 100 });
+    assert.equal(await keep(), false);
+    assert.equal(await redis.get(key), 'another');
+    assert.ok((await redis.ttl(key)) <= 100);
+
+    for (let e = 0xf000; e <= 0xffff; e++)
+        await redis.set(`${COIN}:extraNonce:${e.toString(16)}`, '1');
+    await assert.rejects(
+        take('NiceHash/1.0.0', 1),
+        /all extranonces are in use/
+    );
+    await take('ethminer/0.19.0', 1);
+});
 
 test('two solutions of one work are two shares and one block', async (t) => {
     if (!available) return t.skip(`no Redis on ${HOST}:${PORT}`);

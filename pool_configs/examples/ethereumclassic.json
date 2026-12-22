@@ -30,7 +30,7 @@
         "_comment_accountPassword": "Keystore password for personal_unlockAccount before each payout run.",
         "accountPassword": ""
     },
-    "_comment_ports": "diff is the share difficulty in hashes (1 = 1 hash); size it at hashrate x seconds per share. 8003: GPUs (an RTX 4090 does ~130 MH/s on Etchash, ~5e8 at 4 s), varDiff covers 10-500 MH/s rigs. 8004: Etchash ASICs (Antminer E9 Pro 3.7 GH/s, E11 9.5 GH/s, Jasminer X-series) and proxies, fixed at 4e10. Both ports speak the eth-proxy stratum dialect every current miner and ASIC supports.",
+    "_comment_ports": "diff is the share difficulty in hashes (1 = 1 hash); size it at hashrate x seconds per share. 8003: GPUs (an RTX 4090 does ~130 MH/s on Etchash, ~5e8 at 4 s), varDiff covers 10-500 MH/s rigs. 8004: Etchash ASICs (Antminer E9 Pro 3.7 GH/s, E11 9.5 GH/s, Jasminer X-series) and proxies, fixed at 4e10. That is for miners that speak EthereumStratum/1.0.0; those that speak eth-proxy, as every current miner and ASIC can, have the lowest diff of the two ports, see docs/ethash.md.",
     "ports": {
         "8003": {
             "diff": 500000000,

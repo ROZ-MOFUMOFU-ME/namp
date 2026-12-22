@@ -12,6 +12,7 @@ import EthashJobManager, {
     DEFAULT_EPOCH_LENGTH,
     ETCHASH_EPOCH_LENGTH
 } from '../src/ethashJobManager.ts';
+import { extraNonceOf, randomExtraNonce } from '../src/extraNonces.ts';
 
 /*
  * Ethash job handling: work tracking and share validation.
@@ -317,7 +318,9 @@ test('rejects the same solution in another spelling', () => {
     });
     assert.deepEqual(there.solution, {
         work: WORK[0].slice(2),
-        nonce: 'c302000000000000' // its bytes as they are hashed
+        nonce: 'c302000000000000', // its bytes as they are hashed
+        extraNonce: '000000', // no connection may have this one
+        owner: ''
     });
     assert.deepEqual(there.solution, first.solution);
     const second = submit(
@@ -326,6 +329,50 @@ test('rejects the same solution in another spelling', () => {
     );
     assert.equal(second.valid, true);
     assert.notDeepEqual(second.solution, first.solution);
+});
+
+test('the extranonce of a nonce can be told from the nonce', () => {
+    for (const agent of ['NiceHash/1.0.0', 'nicehash/2', 'lolMiner', '']) {
+        for (let i = 0; i < 200; i++) {
+            const extraNonce = randomExtraNonce(agent);
+            assert.equal(extraNonce.length, /^nice/i.test(agent) ? 4 : 6);
+            for (const digit of ['0', 'f'])
+                assert.equal(
+                    extraNonceOf(extraNonce.padEnd(16, digit)),
+                    extraNonce
+                );
+        }
+    }
+});
+
+test('computes the mix of a share that comes without one', () => {
+    // As EthereumStratum has it: the miner sends its part of the nonce only.
+    const { jm, events } = makeManager();
+    jm.processWork(WORK);
+    const { mixHash, ...share } = mined('0x0102030405060708');
+    const submit = (difficulty: number, more: any = {}) =>
+        jm.processShare({
+            ...share,
+            extraNonceOwner: 'me',
+            difficulty,
+            ...more
+        });
+
+    assert.deepEqual(submit(1e12).error, [23, 'low difficulty share']);
+    assert.deepEqual(submit(1e-9).error, [22, 'duplicate share']);
+
+    const other = mined('0x0102030405060709');
+    const result = submit(1e-9, { nonce: other.nonce });
+    assert.equal(result.valid, true);
+    assert.equal(result.mixHash, other.mixHash, 'what the daemon wants');
+    assert.equal(events.shares[0].mixHash, other.mixHash);
+    // The nonce belongs to the connection it came in through.
+    assert.deepEqual(result.solution, {
+        work: WORK[0].slice(2),
+        nonce: '0907060504030201',
+        extraNonce: '010203',
+        owner: 'me'
+    });
 });
 
 test('an invented mix is neither a share nor a block', () => {

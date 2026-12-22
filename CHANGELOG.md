@@ -5,6 +5,20 @@ generated commit list, this file the summary.
 
 ## Unreleased
 
+- Ethash pools speak EthereumStratum/1.0.0 too, the dialect of NiceHash
+  (`--ethstratum ETHV1` in lolMiner, `stratum2+tcp` in T-Rex and ethminer).
+  Each connection has an extranonce, as in the Bitcoin stratum, and with it
+  the difficulty of its port and `varDiff`. **Miners that speak eth-proxy,
+  the default of most, now all have the lowest `diff` of the pool's ports,
+  without `varDiff`**: they go on mining with the settings they have, and a
+  rig that is too fast for that difficulty takes the other dialect. Give
+  every server of a pool the same `ports`. See
+  [docs/ethash.md](docs/ethash.md#miner-setup).
+- The flood limit of an Ethash connection (600 messages in ten seconds) counts
+  the messages. It counted the pieces that they came in, however many were in
+  one.
+- An Ethash rig has its name once. lolMiner's was doubled with eth-proxy
+  (`<wallet>.<rig>.<rig>`), for lolMiner sends it in two places.
 - The miner page shows the difficulty of a worker as it is. It was multiplied
   by 8192, which is right for Equihash only.
 - With `redis.sentinel`, a payment is sent only after a replica of Redis

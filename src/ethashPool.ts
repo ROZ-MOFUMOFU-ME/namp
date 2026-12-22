@@ -8,6 +8,7 @@ import EthashJobManager, {
     DEFAULT_EPOCH_LENGTH
 } from './ethashJobManager.ts';
 import EthashStratumServer from './ethashStratum.ts';
+import type { TakeExtraNonce } from './extraNonces.ts';
 import { getReadableHashRateString } from './util.ts';
 
 /*
@@ -50,7 +51,11 @@ function describe(error: any): string {
 class EthashPool extends events.EventEmitter {
     [key: string]: any;
 
-    constructor(options: any, authorizeFn: any) {
+    constructor(
+        options: any,
+        authorizeFn: any,
+        takeExtraNonce?: TakeExtraNonce
+    ) {
         super();
         const _this = this;
         const emitLog = (text: string) => _this.emit('log', 'debug', text);
@@ -249,7 +254,7 @@ class EthashPool extends events.EventEmitter {
                 {
                     nonce: submission.nonce,
                     headerHash: work.headerHash,
-                    mixHash: submission.mixHash
+                    mixHash: result.mixHash
                 },
                 function (accepted: boolean) {
                     if (accepted) {
@@ -278,7 +283,7 @@ class EthashPool extends events.EventEmitter {
             return result;
         };
 
-        /** Serve miners the eth-proxy dialect and route their submissions. */
+        /** Serve miners and route their submissions. */
         function startStratum(callback: () => void) {
             if (!options.ports || !Object.keys(options.ports).length) {
                 emitLog(
@@ -292,7 +297,8 @@ class EthashPool extends events.EventEmitter {
                 {
                     ports: options.ports,
                     connectionTimeout: options.connectionTimeout,
-                    banning: options.banning
+                    banning: options.banning,
+                    takeExtraNonce
                 },
                 authorizeFn
             );
@@ -326,7 +332,7 @@ class EthashPool extends events.EventEmitter {
             );
             server.on('client.connected', (client: any) =>
                 emitLog(
-                    `Miner connected: ${client.workerName} (${client.remoteAddress})`
+                    `Miner connected: ${client.workerName} (${client.remoteAddress}), ${client.dialect}`
                 )
             );
             server.on('share', function (submission: any, respond: any) {
@@ -635,8 +641,12 @@ class EthashPool extends events.EventEmitter {
     }
 }
 
-export function createEthashPool(options: any, authorizeFn: any) {
-    return new EthashPool(options, authorizeFn);
+export function createEthashPool(
+    options: any,
+    authorizeFn: any,
+    takeExtraNonce?: TakeExtraNonce
+) {
+    return new EthashPool(options, authorizeFn, takeExtraNonce);
 }
 
 export default EthashPool;

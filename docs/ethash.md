@@ -4,7 +4,7 @@ NAMP serves the Ethash family (Ethereum, Ethereum Classic, VirBiCoin, …)
 through a separate path from the Bitcoin-family coins, because the work model
 is different: there is no coinbase to build, no merkle tree and no header for
 the pool to serialize. The daemon hands out sealed work and the miner returns
-the nonce plus the mix it derived from the DAG.
+the nonce it found.
 
 ```
 eth_getWork    -> [headerHash, seedHash, boundary, blockNumber]
@@ -55,9 +55,9 @@ of them may have made the work, and one that takes it is enough. Payments stay
 with `paymentProcessing.daemon`, or with the first node when that is not set:
 that node needs the key of the pool's address (see below).
 
-`diff` is the share difficulty each miner hashes against. The pool derives the
-share boundary from it and sends that to miners, then decides separately
-whether a share also solved the block.
+`diff` is the share difficulty each miner hashes against (for eth-proxy miners
+the lowest one of all ports, see [Miner setup](#miner-setup)). The pool sends
+it to the miner and decides separately whether a share also solved the block.
 
 The share boundary is never tighter than the network's. Miners submit only
 what clears the target they were given, so a port difficulty above the
@@ -71,10 +71,10 @@ not the billions.
 Ports take the same knobs as the Bitcoin-family stratum
 (pool_configs/examples/virbicoin.json shows the full shape):
 
-- **varDiff** retargets each miner toward `targetTime` seconds per share
-  within `[minDiff, maxDiff]`; the new boundary reaches the miner with the
-  next pushed job. This is what keeps one port usable for rigs of very
-  different sizes and the hashrate chart smooth.
+- **varDiff** retargets each EthereumStratum miner toward `targetTime` seconds
+  per share within `[minDiff, maxDiff]`; the new difficulty comes with the
+  next work. This is what keeps one port usable for rigs of very different
+  sizes and the hashrate chart smooth.
 - **banning** applies the standard policy: after `checkThreshold` shares, an
   IP whose invalid percentage exceeds `invalidPercent` is banned for `time`
   seconds (with the verdict still delivered before the socket closes).
@@ -89,34 +89,59 @@ Coin definitions take an optional `epochLength`:
 
 ## Miner setup
 
-The stratum ports speak the **eth-proxy** dialect, which every Ethash miner
-still in use supports — lolMiner, Rigel, BzMiner, T-Rex (unmaintained since
-2023 but common), ethminer, and the Ethash ASICs (Antminer E9 Pro / E11,
-Jasminer X-series). Each names it differently:
+Every stratum port speaks two dialects, and the miner chooses:
+
+| Dialect                                         | Difficulty                                |
+| ----------------------------------------------- | ----------------------------------------- |
+| **EthereumStratum/1.0.0** (NiceHash's)          | The `diff` of its port, and the `varDiff` |
+| **eth-proxy**, the default of most mining tools | The lowest `diff` of all ports, fixed     |
 
 ```bash
+# EthereumStratum/1.0.0
+lolMiner -a ETHASH --ethstratum ETHV1 -p pool-host:3333 -u 0xYourWallet.rig1
+t-rex -a ethash -o stratum2+tcp://pool-host:3333 -u 0xYourWallet -w rig1
+ethminer -P stratum2+tcp://0xYourWallet.rig1@pool-host:3333
+
+# eth-proxy
 lolMiner -a ETHASH -p pool-host:3333 -u 0xYourWallet.rig1      # --ethstratum ETHPROXY, the default
 rigel -a etchash -o stratum+tcp://pool-host:3333 -u 0xYourWallet.rig1
 t-rex -a ethash -o stratum+tcp://pool-host:3333 -u 0xYourWallet -w rig1
-ethminer -P stratum1+tcp://0xYourWallet.rig1@pool-host:3333   # stratum1 = eth-proxy in ethminer
+ethminer -P stratum1+tcp://0xYourWallet.rig1@pool-host:3333
 # ASIC web UI: stratum+tcp://pool-host:3333, worker 0xYourWallet.rig1
 ```
+
+With EthereumStratum each connection has an extranonce, as in the Bitcoin
+stratum: all its nonces begin with that, so what it solves is its own, and its
+difficulty can be its own too. An eth-proxy miner chooses its whole nonce, and
+what it solves is good on every connection of the pool. So all eth-proxy
+connections have one and the same difficulty, and a rig that is too fast for
+it takes EthereumStratum. Give every server of a pool the same `ports`: the
+lowest `diff` has to be the same on all of them.
+
+Redis holds the extranonces (`<coin>:extraNonce:<extranonce>`), so that no two
+connections of a pool have the same one: each for ten minutes, and that begins
+again every 30 seconds while the connection lasts. When a failover of Redis has
+lost one and another connection has it since, the older connection is closed,
+and its miner connects again. NiceHash gets shorter ones than other miners, two
+bytes instead of three. It wants a difficulty of at least 2, which is a `diff`
+of 8 600 000 000, on a network that is not easier than that.
 
 Size the ports for the hardware of the day. Ethash difficulty is counted in
 hashes, so a port's `diff` is simply hashrate × seconds per share: a
 130 MH/s RTX 4090 at 4 s wants about 5 × 10⁸, an Antminer E9 Pro (3.7 GH/s)
 or E11 (9.5 GH/s) 10¹⁰–10¹¹, and a fixed port for ASIC farms 10¹¹ and up —
-which is what the VirBiCoin production pool runs (100 M varDiff, 1 G, 10 G
-fixed). Etchash's halved epoch length keeps the ETC DAG under 4 GB for
+which is what the VirBiCoin production pool runs (2 G and 44 G with varDiff,
+99 G fixed). Etchash's halved epoch length keeps the ETC DAG under 4 GB for
 years, so 4 GB cards and older ASICs remain usable there.
 
-The NiceHash dialects (EthereumStratum/1.0.0 and 2.0.0, `mining.subscribe`;
-T-Rex's `stratum2+tcp`, lolMiner's `--ethstratum ETHV1`) are **not** spoken;
-a miner that tries one is answered `method not supported` and logged.
+EthereumStratum/2.0.0 (`mining.hello`) and the plain stratum
+(`mining.subscribe` without a version) are **not** spoken; a miner that tries
+one is answered `method not supported` and logged.
 
-Miners log in with `eth_submitLogin`, receive work unsolicited (id 0) on every
-new block, and submit with `eth_submitWork`. `eth_submitHashrate` is
-acknowledged but only informational.
+An eth-proxy miner logs in with `eth_submitLogin`, receives work unsolicited
+(id 0) on every new block, and submits with `eth_submitWork`; the messages of
+both dialects are at the top of `src/ethashStratum.ts`. `eth_submitHashrate`
+is acknowledged but only informational.
 
 The ports listen on IPv6 and IPv4 alike, so a pool hostname with an AAAA
 record works for miners that resolve it over IPv6 (most do, and few fall back
@@ -124,7 +149,8 @@ to IPv4 when refused). Open the ports in both firewall families.
 
 ## How a share is checked
 
-Every share, block candidate or not, has to pass two checks:
+An eth-proxy miner sends the mix of its solution along. Such a share, block
+candidate or not, has to pass two checks:
 
 1. A keccak-only check against the miner's boundary — no DAG, no cache,
    microseconds. It turns most bad shares away.
@@ -133,17 +159,25 @@ Every share, block candidate or not, has to pass two checks:
    but not one that survives this. The epoch's light cache is built once
    (about a second) and kept; after that the check costs about 2 ms a share.
 
+With EthereumStratum the miner sends no mix. The pool computes it first, which
+takes as long as the second check, and then makes the first one. A bad share
+costs as much as a good one here; `banning` and the limit of 600 messages in
+ten seconds for a connection keep that small.
+
 Only then is the share credited or, when it clears the network boundary too,
 handed to `eth_submitWork`, where anything other than a literal `true` counts
 as a rejection.
 
-An Ethash solution is not tied to a connection: there is no extranonce, and
-nodes that mine to the same address usually hand out the same header. One
+Nodes that mine to the same address usually hand out the same header. One
 solution is therefore good at every fork and every server of a pool, and Redis
 keeps it from being counted more than once: `<coin>:solutions:<header>` holds
 the solutions counted for a work until an hour after the last one. A repeat
 that reaches another process is answered with `true` like any share, but not
-credited, and the log says so.
+credited, and the log says so. The same goes for a solution whose nonce begins
+with the extranonce of an EthereumStratum connection, when it comes in through
+another one. An eth-proxy miner comes upon such a nonce by chance too: for each
+of those connections that is one in 16.8 million of its solutions (one in
+65 536 for one of NiceHash).
 
 The share and the block are counted apart. When one server's node refuses a
 block that another's accepts, the solution is one share and one block. Two

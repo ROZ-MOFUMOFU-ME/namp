@@ -2,6 +2,7 @@ import { createPool } from './pool.ts';
 import { createEthashPool } from './ethashPool.ts';
 import { isEthashAlgorithm } from './algoProperties.ts';
 import { missingEthashNativeExports } from './ethashJobManager.ts';
+import { createExtraNonces } from './extraNonces.ts';
 import net from 'net';
 
 import { createRedisClient } from './redisUtil.ts';
@@ -281,7 +282,11 @@ export default function (this: any, logger: Logger) {
 
             const ethashPool: any = createEthashPool(
                 poolOptions,
-                ethashAuthorize
+                ethashAuthorize,
+                createExtraNonces(
+                    shareProcessor.connection,
+                    poolOptions.coin.name
+                )
             );
             followRecording(ethashPool);
             ethashPool.on('log', function (severity: string, text: string) {
