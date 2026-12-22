@@ -199,7 +199,10 @@ export type RedisClient = ReturnType<typeof createRedisClient>;
 
 type SentinelClient = ReturnType<typeof createSentinelClient>;
 
-function isSentinelClient(client: RedisClient): client is SentinelClient {
+/** True when the client follows Sentinel: there a standby takes the master's place by itself. */
+export function isSentinelClient(
+    client: RedisClient
+): client is SentinelClient {
     return typeof (client as any).getMasterNode === 'function';
 }
 

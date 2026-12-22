@@ -5,6 +5,20 @@ generated commit list, this file the summary.
 
 ## Unreleased
 
+- With `redis.sentinel`, a payment is sent only after a replica of Redis
+  has confirmed its note. Redis tells its replica a moment later what it
+  wrote; a failover in that moment left the new master without
+  `<coin>:paymentSending`, and a payment whose answer was lost as well would
+  have been made again. After it has written the note, a payment process now
+  asks Redis, for up to 5 seconds, which process it is, whether it is the
+  master, how much it has written and how much of that a replica has
+  confirmed, in one answer together with the note. It goes on when the Redis
+  that showed the note says, still as the master and still with the note,
+  that a replica has confirmed that much. If not, it sends nothing in that
+  run, tries to remove its own note and logs why. **While no replica is
+  connected, no payment starts** (see the guide, "Redis with a standby").
+  Without `redis.sentinel` a payment starts as before, as soon as its note
+  is written.
 - `blockRefreshInterval` polls again. Since 0.3.0 the pool asked the
   daemon for a block template once at start and never again, so a pool
   heard of a new block only over P2P, from `blocknotify`, or when

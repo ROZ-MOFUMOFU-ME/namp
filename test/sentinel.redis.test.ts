@@ -14,6 +14,7 @@ import {
     redisKey,
     SENTINEL_RETRY_MS
 } from '../src/redisUtil.ts';
+import { dropSending, startSending } from '../src/paymentSending.ts';
 import {
     PENDING_BLOCKS_SCRIPT,
     readPendingBlocks,
@@ -256,6 +257,153 @@ test(
                 'namptest:blocksPending',
                 'namptest:blocksPendingConfirms'
             ]);
+            await client.close();
+        }
+    }
+);
+
+test(
+    'a payment starts only when the replica has its note',
+    { skip: !hasRedis && 'no redis-server installed' },
+    async (t) => {
+        const client: any = createRedisClient(
+            clientConfig(sentinelPorts.slice(0, 2)),
+            () => {}
+        );
+        const replica = procs[1];
+        const key = 'namptest:paymentSending';
+        let time = 0;
+        const start = (sending: any = {}, patience?: number) =>
+            startSending(
+                client,
+                'namptest',
+                Object.assign(sending, {
+                    payment: { time: ++time, txid: '' },
+                    books: []
+                }),
+                0,
+                patience
+            );
+        const ask = async (port: number, args: string[]) => {
+            const there = await plain(port);
+            try {
+                return await there.sendCommand(args);
+            } finally {
+                there.destroy();
+            }
+        };
+        const onReplica = async () =>
+            JSON.parse(String(await ask(replicaPort, ['GET', key]))).id;
+        // The next part, and the next tests, need the replica where it was:
+        // with the master, and known as such to the Sentinels.
+        const replicaIsBack = async () => {
+            await waitFor('the master to have its replica', async () =>
+                /^slave0:.*state=online/m.test(
+                    String(await ask(masterPort, ['INFO', 'replication']))
+                )
+            );
+            for (const port of sentinelPorts.slice(0, 2)) {
+                await waitFor(
+                    `sentinel ${port} to see the replica again`,
+                    async () => {
+                        const replicas: any = await ask(port, [
+                            'SENTINEL',
+                            'REPLICAS',
+                            NAME
+                        ]);
+                        const one = replicas[0];
+                        const flags = Array.isArray(one)
+                            ? one[one.indexOf('flags') + 1]
+                            : one instanceof Map
+                              ? one.get('flags')
+                              : one.flags;
+                        return !!flags && !/down|master/.test(String(flags));
+                    }
+                );
+            }
+        };
+        const refused = async (when: string) => {
+            await assert.rejects(start({}, 1500), (error: Error) => {
+                t.diagnostic(`${when}: ${error.message}`);
+                return (
+                    error.message ===
+                    'no standby of Redis confirmed the note of the payment within 1.5 seconds (is one connected?), and nothing was sent'
+                );
+            });
+            assert.equal(await client.get(key), null);
+        };
+        try {
+            // right after its start the replica is still being filled, and
+            // the Sentinels are still finding each other
+            await replicaIsBack();
+
+            // It starts, and by then the replica has the note.
+            const first: any = {};
+            await start(first);
+            assert.equal(await onReplica(), first.id);
+            await dropSending(client, 'namptest', first);
+
+            // The connection that wrote the note ends before Redis is asked
+            // what its replica has: the client connects anew and asks there.
+            // That does no harm, as the answer says by itself which Redis
+            // gave it, and what that one has written and its replica
+            // confirmed: it starts, and the replica has the note.
+            const send = client.sendCommand.bind(client);
+            let cut: unknown;
+            client.sendCommand = async (
+                readonly: boolean,
+                args: string[],
+                ...rest: unknown[]
+            ) => {
+                if (
+                    cut === undefined &&
+                    String(args[1]).includes("redis.call('INFO'")
+                ) {
+                    const id = String(await send(false, ['CLIENT', 'ID']));
+                    cut = await ask(masterPort, ['CLIENT', 'KILL', 'ID', id]);
+                }
+                return send(readonly, args, ...rest);
+            };
+            const second: any = {};
+            try {
+                await start(second);
+            } finally {
+                client.sendCommand = send;
+            }
+            // that connection was there, and was ended
+            assert.equal(Number(cut), 1);
+            assert.equal(await onReplica(), second.id);
+            await dropSending(client, 'namptest', second);
+
+            // A replica that is halted keeps its connection, and does not
+            // confirm the note.
+            replica.kill('SIGSTOP');
+            try {
+                await refused('the replica is halted');
+            } finally {
+                replica.kill('SIGCONT');
+            }
+            await replicaIsBack();
+
+            // No replica connected at all: the master alone does not do.
+            await ask(replicaPort, ['REPLICAOF', 'NO', 'ONE']);
+            try {
+                await waitFor('the master to be alone', async () =>
+                    /^connected_slaves:0\r?$/m.test(
+                        String(await ask(masterPort, ['INFO', 'replication']))
+                    )
+                );
+                await refused('no replica is connected');
+            } finally {
+                await ask(replicaPort, [
+                    'REPLICAOF',
+                    PRIVATE,
+                    String(masterPort)
+                ]);
+            }
+            await replicaIsBack();
+        } finally {
+            await client.del([key]);
             await client.close();
         }
     }

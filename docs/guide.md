@@ -564,8 +564,27 @@ then ignored:
   When no Sentinel answers at startup, the pool asks again every 5 seconds
   and takes no miners meanwhile (see above).
 - A failover can lose the writes of its last moment that had not reached the
-  replica yet. When `<coin>:paymentSending` is among them, that payment is made
-  again. Run drills (`SENTINEL FAILOVER <name>`) at a quiet time.
+  replica yet. So with `redis.sentinel` the pool sends a payment only after
+  a replica has confirmed `<coin>:paymentSending`, the note of that payment:
+  it asks Redis for up to 5 seconds, and goes on when the Redis that showed
+  the note says, still as the master and still with the note, that a replica
+  has confirmed as much as it had written by then (every answer names the
+  Redis that gave it). When the pool cannot make sure of this (no replica
+  confirms it in time, another Redis answers meanwhile, or the note is
+  gone), it sends nothing in that run, tries to remove its own note, and
+  logs why. This keeps the note of a payment that was sent through a
+  failover to the replica that confirmed it. It does not help when both
+  copies are lost, or when a replica is set back after it has confirmed.
+  With more than one replica the pool goes on when one of them has
+  confirmed, and Sentinel may promote another one that has not: the pool is
+  made for one replica.
+- So **a pool with `redis.sentinel` starts no payment while no replica is
+  connected** (mining and the books go on): after a failover, until the old
+  master is back as a replica. The payments go on by themselves then. There
+  is no switch to pay without a replica: bring one back. (A pool without
+  `redis.sentinel` waits for nothing, but does not follow a failover
+  either: that is for a Redis that runs without Sentinel.)
+- Run drills (`SENTINEL FAILOVER <name>`) at a quiet time all the same.
 
 ## Docker
 
