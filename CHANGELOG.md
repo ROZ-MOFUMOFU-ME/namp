@@ -5,6 +5,8 @@ generated commit list, this file the summary.
 
 ## Unreleased
 
+- The miner page shows the difficulty of a worker as it is. It was multiplied
+  by 8192, which is right for Equihash only.
 - With `redis.sentinel`, a payment is sent only after a replica of Redis
   has confirmed its note. Redis tells its replica a moment later what it
   wrote; a failover in that moment left the new master without

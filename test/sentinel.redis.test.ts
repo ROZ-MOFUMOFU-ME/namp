@@ -244,7 +244,7 @@ test(
                     name: 'Alice.rig1',
                     shares: 4,
                     invalidshares: 2,
-                    diff: -16384
+                    diff: 2
                 }
             ]);
             assert.deepEqual(readPendingBlocks(replies[2]), {

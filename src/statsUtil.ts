@@ -211,7 +211,8 @@ export function readShareWindow(reply: any) {
             name: workers[i],
             shares: Number(workers[i + 1]),
             invalidshares: Number(workers[i + 2]),
-            diff: Math.round(Number(workers[i + 3]) * 8192)
+            // for display: the difficulty of its newest share
+            diff: Number(Math.abs(Number(workers[i + 3])).toPrecision(6))
         });
     }
     for (let i = 0; i < miners.length; i += 3) {

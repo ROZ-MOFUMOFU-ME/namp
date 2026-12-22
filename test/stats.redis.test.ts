@@ -362,7 +362,7 @@ function oldWindowSums(entries: string[]) {
         const workerShares = parseFloat(parts[0]);
         const miner = parts[1].split('.')[0];
         const worker = parts[1];
-        const diff = Math.round(Number(parts[0]) * 8192);
+        const diff = Number(Math.abs(Number(parts[0])).toPrecision(6));
         if (workerShares > 0) {
             shares += workerShares;
             if (worker in workers) {
@@ -568,7 +568,9 @@ test('the scripts skip entries they cannot read', async (t) => {
         { score: 3, value: 'nan:bad.rig:2' },
         { score: 4, value: '5:solo:3' },
         { score: 5, value: '2:solo' },
-        { score: 6, value: '0:zero.rig:4' }
+        { score: 6, value: '0:zero.rig:4' },
+        { score: 7, value: '2345678901.25:big:5' },
+        { score: 8, value: '-0.0123:late:6' }
     ]);
     const sums = readShareWindow(
         await redis.eval(SHARE_WINDOW_SCRIPT, {
@@ -577,14 +579,23 @@ test('the scripts skip entries they cannot read', async (t) => {
         })
     );
     await redis.del(key);
-    assert.equal(sums.shares, 7);
+    assert.equal(sums.shares, 2345678908.25);
     assert.deepEqual(sums.workers, [
-        { name: 'solo', shares: 7, invalidshares: 0, diff: 2 * 8192 },
-        { name: 'zero.rig', shares: 0, invalidshares: 0, diff: 0 }
+        { name: 'solo', shares: 7, invalidshares: 0, diff: 2 },
+        { name: 'zero.rig', shares: 0, invalidshares: 0, diff: 0 },
+        {
+            name: 'big',
+            shares: 2345678901.25,
+            invalidshares: 0,
+            diff: 2345680000
+        },
+        { name: 'late', shares: 0, invalidshares: 0.0123, diff: 0.0123 }
     ]);
     assert.deepEqual(sums.miners, [
         { name: 'solo', shares: 7, invalidshares: 0 },
-        { name: 'zero', shares: 0, invalidshares: 0 }
+        { name: 'zero', shares: 0, invalidshares: 0 },
+        { name: 'big', shares: 2345678901.25, invalidshares: 0 },
+        { name: 'late', shares: 0, invalidshares: 0.0123 }
     ]);
 
     const pendingKey = 'oddentriestest:blocksPending';
