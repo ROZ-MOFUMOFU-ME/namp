@@ -65,8 +65,11 @@ const SOLUTIONS_TTL_S = 60 * 60;
  * - The block commands (ARGV[2]) run unless the block has its mark (KEYS[2]).
  *
  * The commands run as in MULTI, where one failing command does not stop the
- * rest, except that a RENAME of a key that does not exist is skipped
- * (timesCurrent only exists for PPLNT). They are decoded before anything is
+ * rest, except for a RENAME: it is skipped when its key does not exist
+ * (timesCurrent only exists for PPLNT), and when the new name is taken. Two
+ * miners can solve one height at nearly the same moment, and only one of the
+ * blocks pays: the round that the first one closed stays, and the shares since
+ * then count for the next round. The commands are decoded before anything is
  * written. Returns {share, block, errors of failed commands...}: 1 when this
  * run did it, 0 for a repeat or when there was nothing to do.
  */
@@ -75,7 +78,7 @@ local share, block = cjson.decode(ARGV[1]), cjson.decode(ARGV[2])
 local result = {0, 0}
 local function run(commands)
     for _, command in ipairs(commands) do
-        if string.lower(command[1]) ~= 'rename' or redis.call('EXISTS', command[2]) == 1 then
+        if string.lower(command[1]) ~= 'rename' or (redis.call('EXISTS', command[2]) == 1 and redis.call('EXISTS', command[3]) == 0) then
             local reply = redis.pcall(unpack(command))
             if type(reply) == 'table' and reply.err then
                 table.insert(result, command[1] .. ' ' .. command[2] .. ': ' .. reply.err)
@@ -609,7 +612,8 @@ export default function (
             // timesCurrent (PPLNT per-worker round time, written by the master
             // process) may not exist -- e.g. a block found before any non-block
             // share recreated it for the round, or a PROP pool. The block
-            // script skips a RENAME of a missing key.
+            // script skips a RENAME of a missing key, and one to a height that
+            // has its round already.
             blockCommands.push([
                 'rename',
                 coin + ':shares:timesCurrent',

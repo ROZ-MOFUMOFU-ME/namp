@@ -19,6 +19,13 @@ generated commit list, this file the summary.
   connected, no payment starts** (see the guide, "Redis with a standby").
   Without `redis.sentinel` a payment starts as before, as soon as its note
   is written.
+- Two blocks of one height no longer lose a round (`prop`, `pplnt`). Two
+  miners can solve a height at nearly the same moment; each block renamed
+  `<coin>:shares:roundCurrent` to `<coin>:shares:round<height>`, so the
+  second one replaced the round that the first one had closed, and whoever
+  found it got nearly all of the reward. The first round stays now, and the
+  shares since then count for the next one. `pplns` was not affected (it
+  pays by its window).
 - `blockRefreshInterval` polls again. Since 0.3.0 the pool asked the
   daemon for a block template once at start and never again, so a pool
   heard of a new block only over P2P, from `blocknotify`, or when

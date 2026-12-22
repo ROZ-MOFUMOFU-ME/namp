@@ -485,6 +485,38 @@ test('a worker name that is not whole text loses neither the share nor the block
     await until(() => journalFiles().length === 0);
 });
 
+test('two blocks of one height: the round stays as the first one closed it', async (t) => {
+    if (!available) return t.skip(`no Redis on ${HOST}:${PORT}`);
+
+    const [first, second] = [makeProcessor(), makeProcessor()];
+    const other = 'OtherAddress.rig1';
+    const round = `${COIN}:shares:round`;
+    const times = `${COIN}:shares:times`;
+    first.handleShare(true, false, shareOf({ worker: other, difficulty: 48 }));
+    await written(first);
+    await redis.hSet(`${times}Current`, other, '60');
+    first.handleShare(true, true, solved('h1', 'n1'));
+    await written(first);
+    await redis.hSet(`${times}Current`, RIG, '1');
+    second.handleShare(true, true, solved('h2', 'n1'));
+    await written(second);
+    // One of the two pays, by this round.
+    assert.deepEqual(await redis.hGetAll(`${round}4321`), {
+        [other]: '48',
+        [RIG]: '16'
+    });
+    assert.deepEqual(await redis.hGetAll(`${times}4321`), { [other]: '60' });
+    assert.equal(await redis.sCard(`${COIN}:blocksPending`), 2);
+
+    // The share of the other one counts for the next height.
+    assert.deepEqual(await redis.hGetAll(`${round}Current`), { [RIG]: '16' });
+    second.handleShare(true, true, solved('h3', 'n1', { height: 4322 }));
+    await written(second);
+    assert.deepEqual(await redis.hGetAll(`${round}4322`), { [RIG]: '32' });
+    assert.deepEqual(await redis.hGetAll(`${times}4322`), { [RIG]: '1' });
+    assert.equal(await redis.exists(`${round}Current`), 0);
+});
+
 test('a file of the version before this one is recorded, whatever its worker is called', async (t) => {
     if (!available) return t.skip(`no Redis on ${HOST}:${PORT}`);
 
