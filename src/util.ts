@@ -36,9 +36,7 @@ export function addressFromEx(
             versionByte,
             Buffer.from(ripdm160Key, 'hex')
         ]);
-        const checksum = sha256d(addrBase).slice(0, 4);
-        const address = Buffer.concat([addrBase, checksum]);
-        return base58.encode(address);
+        return base58.encode(addrBase); // with its checksum
     } catch {
         return null;
     }

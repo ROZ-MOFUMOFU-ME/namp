@@ -39,15 +39,6 @@ import * as StratumUtil from './util.ts';
 import algos from './algoProperties.ts';
 import type { Logger } from './logUtil.ts';
 
-// `util` is referenced (but never imported) by getProperAddress/handleAddress
-// below; declared here as a type-only ambient binding so the reference type-checks
-// without introducing a runtime value (preserving the original behavior).
-declare const util: any;
-// `callback` is referenced in dead/unreachable code inside getProperAddress
-// (after an unconditional return); declared type-only so it type-checks without
-// introducing a runtime value (preserving the original behavior).
-declare const callback: any;
-
 export default function (logger: Logger) {
     const poolConfigs: any = JSON.parse(process.env.pools as string);
 
@@ -2081,7 +2072,8 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
     // it right after that (a fee over -maxtxfee, for one): only its own log says
     // so, and the miners never get it. So the node gets it once more, as it is.
     // With the same txid and the same inputs, nobody is paid twice. One that the
-    // books do not have is left alone: a later run pays those miners.
+    // books do not have is left alone: a later run pays those miners. False when
+    // one of the books is still not out.
     async function sendAgain() {
         const tip = await ask('getblockhash', [await ask('getblockcount', [])]);
         const { transactions } = await ask('listsinceblock', [tip]);
@@ -2096,12 +2088,13 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
         if (missing.size)
             for (const txid of await ask('getrawmempool', []))
                 missing.delete(txid);
-        if (!missing.size) return;
+        if (!missing.size) return true;
 
         const booked = await inBooks(
             [...missing.keys()],
             Math.min(...missing.values())
         );
+        let allOut = true;
         // the oldest first: another one may spend its change
         for (const [txid] of [...missing].sort((a, b) => a[1] - b[1])) {
             if (!booked.has(txid)) continue;
@@ -2129,6 +2122,7 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                     'Sent a payment again that had not gone out; txid: ' + txid
                 );
             } catch (error: any) {
+                allOut = false;
                 logger.error(
                     logSystem,
                     logComponent,
@@ -2138,6 +2132,7 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                 );
             }
         }
+        return allOut;
     }
 
     // sendrawtransaction, with any fee: the highest fee rate has been its second
@@ -2169,6 +2164,8 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
         let daemonHeight: any;
         // how many payments the books had when this run read them
         let paymentsBefore: any;
+        // the wallet has less than it owes: this run pays nobody
+        let shortOfFunds = false;
 
         let timeSpentRPC = 0;
         let timeSpentRedis = 0;
@@ -2187,7 +2184,7 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
             startTimeRPC = Date.now();
         };
         const endRPCTimer = function () {
-            timeSpentRPC += Date.now() - startTimeRedis;
+            timeSpentRPC += Date.now() - startTimeRPC;
         };
 
         // PPLNS: load the per-block share-log snapshots and resolve the window
@@ -2671,6 +2668,35 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                                                     ]);
                                                 }
                                             });
+                                            // no block of a height is on the chain: the first one goes
+                                            // the way of every lost block, which gives the shares back
+                                            dups.forEach(function (r: any) {
+                                                const same = dups.filter(
+                                                    (d: any) =>
+                                                        d.height === r.height
+                                                );
+                                                const lost =
+                                                    invalidBlocks.filter(
+                                                        (command: any) =>
+                                                            same.some(
+                                                                (d: any) =>
+                                                                    d.serialized ===
+                                                                    command[3]
+                                                            )
+                                                    );
+                                                if (
+                                                    same[0] === r &&
+                                                    lost.length === same.length
+                                                ) {
+                                                    r.duplicate = false;
+                                                    invalidBlocks.splice(
+                                                        invalidBlocks.indexOf(
+                                                            lost[0]
+                                                        ),
+                                                        1
+                                                    );
+                                                }
+                                            });
                                             // filter out all duplicates to prevent double payments
                                             rounds = rounds.filter(function (
                                                 round: any
@@ -3097,7 +3123,11 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                                                     'Error checking pool balance before processing payments.'
                                                 );
                                                 return callback(true);
-                                            } else if (tBalance < totalOwed) {
+                                            } else if (
+                                                // just enough does not pay the fee
+                                                totalOwed > 0 &&
+                                                tBalance <= totalOwed
+                                            ) {
                                                 logger.error(
                                                     logSystem,
                                                     logComponent,
@@ -3111,6 +3141,7 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                                                         ) +
                                                         '); possibly waiting for txs.'
                                                 );
+                                                shortOfFunds = true;
                                                 performPayment = false;
                                             } else if (tBalance > totalOwed) {
                                                 performPayment = true;
@@ -3771,7 +3802,17 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                     addressAccount: any,
                     callback: any
                 ) {
-                    let tries = 0;
+                    // one more for each time that the rewards are decreased
+                    let tries = 1;
+                    // what the daemon calls the addresses, once it has
+                    // refused a payment: null for one that is none
+                    let payees: Record<string, string | null> | null = null;
+                    const addressOf = function (w: string) {
+                        const address = payoutAddress(w);
+                        return address && payees && address in payees
+                            ? payees[address]
+                            : address;
+                    };
                     const trySend = function (withholdPercent: any) {
                         // What an entry gives its address: its balance and its
                         // reward, less what is withheld for the fee. A debt
@@ -3791,9 +3832,6 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                         let totalSent = 0;
                         let totalShares = 0;
 
-                        // track attempts made, calls to trySend...
-                        tries++;
-
                         // total up miner's balances
                         for (const w in workers) {
                             const worker = workers[w];
@@ -3802,10 +3840,16 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                             worker.reward = worker.reward || 0;
                             // get miner payout totals
                             const toSendSatoshis = toSendOf(worker);
-                            const address = (worker.address = (
-                                worker.address ||
-                                getProperAddress(w.split('.')[0])
-                            ).trim());
+                            const address = addressOf(w);
+                            if (!address) {
+                                logger.error(
+                                    logSystem,
+                                    logComponent,
+                                    'Keeping balance: cannot determine payout address for worker ' +
+                                        w
+                                );
+                                continue;
+                            }
                             // An entry below 0 is a debt: a payment that was
                             // booked by hand (docs/guide.md, "When the answer
                             // to a payment is lost"). It counts against the
@@ -3819,11 +3863,14 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                             const worker = workers[w];
                             worker.balance = worker.balance || 0;
                             worker.reward = worker.reward || 0;
+                            const address = addressOf(w);
+                            if (!address) {
+                                // the full reward, on a retry for fees too
+                                worker.sent = 0;
+                                worker.balanceChange = worker.reward;
+                                continue;
+                            }
                             const toSendSatoshis = toSendOf(worker);
-                            const address = (worker.address = (
-                                worker.address ||
-                                getProperAddress(w.split('.')[0])
-                            ).trim());
                             // if miners total is enough, go ahead and add this worker balance
                             if (minerTotals[address] >= minPaymentSatoshis) {
                                 totalSent += toSendSatoshis;
@@ -3836,12 +3883,10 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                                     (addressAmounts[address] || 0) + worker.sent
                                 );
                             } else {
-                                // add to balance, not enough minerals
+                                // add to balance, not enough minerals: all of
+                                // it, also when less is paid for the fees
                                 worker.sent = 0;
-                                worker.balanceChange = Math.max(
-                                    toSendSatoshis - worker.balance,
-                                    0
-                                );
+                                worker.balanceChange = worker.reward;
                                 // track balance changes
                                 if (worker.balanceChange > 0) {
                                     if (
@@ -3932,6 +3977,7 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                                         (higherPercent * 100).toFixed(1) +
                                         '% and retrying'
                                 );
+                                tries++;
                                 trySend(higherPercent);
                                 return;
                             }
@@ -3946,6 +3992,17 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                                 'Error sending payments ' +
                                     JSON.stringify(error)
                             );
+                            // One name that is no address (-5), or one address
+                            // in two spellings (-8), and the daemon refuses the
+                            // payments of everyone, run after run.
+                            if (!payees && [-5, -8].includes(error.code)) {
+                                askPayees(function (answers) {
+                                    if (!answers) return callback(true);
+                                    payees = answers;
+                                    trySend(withholdPercent);
+                                });
+                                return;
+                            }
                             // payment failed, prevent updates to redis
                             callback(true);
                         };
@@ -4046,8 +4103,65 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                         ).then(send, notPaid);
                     };
 
-                    // attempt to send any owed payments
-                    trySend(0);
+                    // Asks the daemon about the addresses of all workers, also of
+                    // those below the minimum: together with another spelling
+                    // they may reach it, and a debt counts for both. Calls back
+                    // with what it calls each of them, or with nothing when that
+                    // changes nothing (or it did not say).
+                    const askPayees = function (
+                        done: (
+                            answers: Record<string, string | null> | null
+                        ) => void
+                    ) {
+                        const addresses = [
+                            ...new Set(Object.keys(workers).map(payoutAddress))
+                        ].filter((address) => address !== null);
+                        startRPCTimer();
+                        daemon.batchCmd(
+                            addresses.map((address) => [
+                                'validateaddress',
+                                [address]
+                            ]),
+                            function (error: any, answers: any) {
+                                endRPCTimer();
+                                const known: Record<string, string | null> = {};
+                                const asked =
+                                    !error &&
+                                    Array.isArray(answers) &&
+                                    answers.length === addresses.length &&
+                                    answers.every(function (answer, i) {
+                                        const result = answer?.result;
+                                        if (
+                                            answer?.id !== i ||
+                                            typeof result?.isvalid !== 'boolean'
+                                        )
+                                            return false;
+                                        known[addresses[i]] = result.isvalid
+                                            ? result.address || addresses[i]
+                                            : null;
+                                        return true;
+                                    });
+                                done(
+                                    asked &&
+                                        addresses.some((a) => known[a] !== a)
+                                        ? known
+                                        : null
+                                );
+                            }
+                        );
+                    };
+
+                    // attempt to send any owed payments. A debt has to count
+                    // against every spelling of its address, so with one in
+                    // the books the daemon is asked before the first try.
+                    const inDebt = Object.keys(workers).some(
+                        (w) => workers[w].balance < 0 && payoutAddress(w)
+                    );
+                    if (!inDebt) return trySend(0);
+                    askPayees(function (answers) {
+                        payees = answers;
+                        trySend(0);
+                    });
                 },
 
                 /*
@@ -4083,20 +4197,27 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
                                               .join('; ')
                                         : error.message)
                             );
-                            callback();
+                            callback(true);
                         }
                     );
                 }
             ],
-            async function () {
-                await sendAgain().catch((error) =>
+            async function (failed: any) {
+                const allOut = await sendAgain().catch((error) => {
                     logger.error(
                         logSystem,
                         logComponent,
                         'Could not look for payments that have not gone out: ' +
                             error.message
-                    )
-                );
+                    );
+                    return false;
+                });
+                // when a run last came to its end with nothing wrong, for
+                // whoever watches the payments (/api/health)
+                if (!failed && !shortOfFunds && allOut)
+                    redisClient
+                        .hSet(coin + ':stats', 'lastPaymentRun', Date.now())
+                        .catch(() => {});
                 paymentInterval = setTimeout(
                     processPayments,
                     paymentIntervalSecs * 1000
@@ -4118,13 +4239,13 @@ function SetupForPool(logger: Logger, poolOptions: any, setupFinished: any) {
         );
     };
 
-    function handleAddress(address: any) {
-        if (address.length === 40) {
-            return util.addressFromEx(poolOptions.address, address);
-        } else return address;
-    }
-
-    function getProperAddress(address: any) {
-        return handleAddress(address);
+    /** The address that a worker's name begins with, or null when it holds
+     *  none. 40 hex digits are the hash of a key, paid at its address. */
+    function payoutAddress(worker: string): string | null {
+        const address = worker.split('.')[0].trim();
+        if (address.length !== 40) return address || null;
+        return /^[0-9a-f]{40}$/i.test(address)
+            ? StratumUtil.addressFromEx(poolOptions.address, address)
+            : null;
     }
 }

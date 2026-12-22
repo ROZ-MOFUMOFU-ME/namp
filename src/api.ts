@@ -277,11 +277,12 @@ export default function (
                     if (url_parms.length > 0) {
                         const history: any = {};
                         const workers: any = {};
-                        let address: any = url_parms[1] || null;
+                        // make sure it is just the miners address
+                        const address = url_parms[1].split('.')[0];
                         //res.end(portalStats.getWorkerStats(address));
-                        if (address != null && address.length > 0) {
-                            // make sure it is just the miners address
-                            address = address.split('.')[0];
+                        // nothing else: an empty one was everyone's, and
+                        // Redis reads *, ? and [ as a pattern
+                        if (/^[\w:-]+$/.test(address)) {
                             // get miners balance along with worker balances
                             portalStats.getBalanceByAddress(
                                 address,

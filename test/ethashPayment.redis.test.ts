@@ -1279,6 +1279,12 @@ test('a pre-1.1.0 wei balance is refused, not paid out, and so is one that is no
         '242000000000000000000',
         'the balance is left untouched for the operator to convert'
     );
+    // whoever watches the payments hears of it, until all of them are right
+    const done = () => redis.hGet(`${COIN}:stats`, 'lastPaymentRun');
+    assert.equal(await done(), null);
+    await redis.del(`${COIN}:balances`);
+    await processor.runOnce();
+    assert.ok(Number(await done()) > 0);
 });
 
 test('the pool fee is taken off the block before miners are paid', async (t) => {

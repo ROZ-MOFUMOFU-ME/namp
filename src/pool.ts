@@ -1369,7 +1369,7 @@ class Pool extends events.EventEmitter {
             async.filter(
                 stratumClients,
                 filterFn,
-                function (clientsToRelinquish: any) {
+                function (_error: any, clientsToRelinquish: any) {
                     clientsToRelinquish.forEach(function (cObj: any) {
                         cObj.client.removeAllListeners();
                         _this.stratumServer.removeStratumClientBySubId(

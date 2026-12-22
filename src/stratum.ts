@@ -12,6 +12,11 @@ import varDiff from './varDiff.ts';
 import algos, { diff1 } from './algoProperties.ts';
 
 const isValidHexRegex = /^[0-9A-Fa-f]+$/;
+// How many names one connection may log in with.
+const MAX_LOGINS = 1000;
+// How long the difficulty before a change still counts, from the first job
+// after it.
+const PREVIOUS_DIFFICULTY_MS = 60000;
 
 /**
  * A difficulty the miner chose itself (mining.suggest_difficulty,
@@ -588,8 +593,19 @@ class StratumClient extends events.EventEmitter {
     constructor(options: any) {
         super();
         let pendingDifficulty: any = null;
+        // until when a share may still be of the difficulty before the last
+        // change
+        let previousUntil: number | null = null;
         //private members
         this.socket = options.socket;
+
+        // the names this connection has asked to log in with, each with its
+        // password and whether it may mine (undefined until the answer)
+        const logins = new Map<
+            string,
+            { password: string; authorized?: boolean }
+        >();
+        this.logins = logins;
 
         this.remoteAddress = normalizeIp(options.socket.remoteAddress);
 
@@ -815,25 +831,48 @@ class StratumClient extends events.EventEmitter {
                 }
                 return;
             }
-            _this.workerName = params[0];
+            const workerName: string = params[0];
+            const before = logins.get(workerName);
+            if (!before && logins.size >= MAX_LOGINS) {
+                if (replyToSocket) {
+                    sendJson({
+                        id: message.id,
+                        result: false,
+                        error: [20, 'too many workers', null]
+                    });
+                }
+                return;
+            }
+            _this.workerName = workerName;
             _this.workerPass =
                 typeof params[1] === 'string'
                     ? params[1]
                     : params[1] == null
                       ? ''
                       : String(params[1]);
+            // a name that logs in once more goes on mining until the answer
+            const login = {
+                password: _this.workerPass,
+                authorized: before?.authorized
+            };
+            logins.set(workerName, login);
             options.authorizeFn(
                 _this.remoteAddress,
                 options.socket.localPort,
-                _this.workerName,
+                workerName,
                 _this.workerPass,
                 function (result: any) {
-                    _this.authorized = !result.error && result.authorized;
+                    login.authorized = !result.error && result.authorized;
+                    // a name that is refused takes nothing from the others of
+                    // a proxy
+                    _this.authorized = [...logins.values()].some(
+                        (l) => l.authorized
+                    );
 
                     if (replyToSocket) {
                         sendJson({
                             id: message.id,
-                            result: _this.authorized,
+                            result: login.authorized,
                             error: result.error
                         });
                     }
@@ -932,7 +971,13 @@ class StratumClient extends events.EventEmitter {
                     result: null,
                     error: [24, 'unauthorized worker', null]
                 });
-                considerBan(false);
+                // no offence while a login still waits for its answer
+                if (
+                    ![...logins.values()].some(
+                        (login) => login.authorized === undefined
+                    )
+                )
+                    considerBan(false);
                 return;
             }
             if (!_this.extraNonce1) {
@@ -966,8 +1011,33 @@ class StratumClient extends events.EventEmitter {
                 considerBan(false);
                 return;
             }
+            // Whose share it is. Nobody has checked the name in it, so it has
+            // to be one that has logged in here: any other may be no address
+            // at all, and a proxy's other miners are not to get it either (nor
+            // a ban for it). A connection with one login has no other miners:
+            // there the share is its own, whatever name it has.
+            const name =
+                logins.size === 1
+                    ? logins.keys().next().value!
+                    : message.params[0];
+            if (!logins.get(name)?.authorized) {
+                sendJson({
+                    id: message.id,
+                    result: null,
+                    error: [24, 'unauthorized worker', null]
+                });
+                return;
+            }
+            // The previous difficulty is for work the miner had from before
+            // the change. Without an end, a miner that never took the new one
+            // got more than its work: its low shares at the old difficulty and
+            // its high ones at the new.
+            if (previousUntil !== null && Date.now() > previousUntil) {
+                _this.previousDifficulty = undefined;
+                previousUntil = null;
+            }
             const params: any = {
-                name: message.params[0],
+                name,
                 jobId: message.params[1],
                 extraNonce2: message.params[2].toLowerCase(),
                 nTime: message.params[3].toLowerCase(),
@@ -1196,6 +1266,7 @@ class StratumClient extends events.EventEmitter {
             if (difficulty === this.difficulty) return false;
 
             _this.previousDifficulty = _this.difficulty;
+            previousUntil = null;
             _this.difficulty = difficulty;
             sendJson({
                 id: null,
@@ -1236,6 +1307,11 @@ class StratumClient extends events.EventEmitter {
         console.log('[DEBUG][stratum] sendMiningJob:', JSON.stringify(json));*/
 
             sendJson(json);
+
+            // the first job of the new difficulty: work from before it ends
+            // soon
+            if (_this.previousDifficulty && previousUntil === null)
+                previousUntil = Date.now() + PREVIOUS_DIFFICULTY_MS;
         };
 
         this.manuallyAuthClient = function (username: any, password: any) {
@@ -1275,6 +1351,7 @@ class StratumServer extends events.EventEmitter {
         const stratumClients: any = {};
         const subscriptionCounter = SubscriptionCounter();
         let rebroadcastTimeout: any;
+        let purgeInterval: any;
         let stopped = false;
         // Listening servers, kept so the pool can shut them down (tests, and any
         // graceful shutdown path); the pool itself runs them for its lifetime.
@@ -1376,10 +1453,10 @@ class StratumServer extends events.EventEmitter {
         (function init() {
             //Interval to look through bannedIPs for old bans and remove them in order to prevent a memory leak
             if (options.banning && options.banning.enabled) {
-                setInterval(function () {
+                purgeInterval = setInterval(function () {
                     for (const ip in bannedIPs) {
                         const banTime = bannedIPs[ip];
-                        if (Date.now() - banTime > options.banning.time)
+                        if (Date.now() - banTime > bannedMS!)
                             delete bannedIPs[ip];
                     }
                 }, 1000 * options.banning.purgeInterval);
@@ -1475,6 +1552,7 @@ class StratumServer extends events.EventEmitter {
         this.stop = function (callback?: () => void) {
             stopped = true;
             clearTimeout(rebroadcastTimeout);
+            clearInterval(purgeInterval);
             for (const id of Object.keys(stratumClients)) {
                 stratumClients[id]?.socket?.destroy();
             }
@@ -1509,10 +1587,8 @@ class StratumServer extends events.EventEmitter {
             const subId = _this.handleNewClient(clientObj.socket);
             if (subId != null) {
                 // not banned!
-                stratumClients[subId].manuallyAuthClient(
-                    clientObj.workerName,
-                    clientObj.workerPass
-                );
+                for (const [name, { password }] of clientObj.logins)
+                    stratumClients[subId].manuallyAuthClient(name, password);
                 stratumClients[subId].manuallySetValues(clientObj);
             }
         };

@@ -103,6 +103,7 @@ export default function (this: any, logger: Logger) {
                         function (miner: any, cback: any) {
                             // relinquish miners that are attached to one of the "Auto-switch" ports and leave the others there.
                             cback(
+                                null,
                                 proxyPorts.indexOf(
                                     miner.client.socket.localPort.toString()
                                 ) !== -1

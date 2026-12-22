@@ -163,12 +163,7 @@ interface Wallet {
     stops?: 'says so in HTML' | 'breaks off';
     /** The payments it was asked for, and what it makes of the next one. */
     payments?: any[];
-    paying?:
-        | 'refuses'
-        | 'refuses, but has it'
-        | 'short of funds once'
-        | 'no txid'
-        | Wallet['stops'];
+    paying?: 'refuses' | 'refuses, but has it' | 'no txid' | Wallet['stops'];
     /** A payment whose answer is lost was not made at all. */
     forgets?: boolean;
     /** What it has sent. */
@@ -193,6 +188,25 @@ interface Wallet {
     old?: boolean;
     /** The addresses that it writes in another way than the miner. */
     writes?: Record<string, string>;
+    /** What it does not take for an address. */
+    noAddress?: string[];
+    /** What it has. */
+    funds?: number;
+    /** How many of the next payments are too much for it, with their fee. */
+    short?: number;
+}
+
+/** What sendmany says to these addresses before it looks at anything else. */
+function refusal({ noAddress, writes }: Wallet, amounts: object) {
+    const known = new Set<string>();
+    for (const address of Object.keys(amounts)) {
+        if (noAddress?.includes(address))
+            return { code: -5, message: `Invalid address: ${address}` };
+        const name = writes?.[address] ?? address;
+        if (known.has(name))
+            return { code: -8, message: `duplicated address: ${address}` };
+        known.add(name);
+    }
 }
 
 function startWallet(wallet: Wallet) {
@@ -201,11 +215,13 @@ function startWallet(wallet: Wallet) {
             return { code: -28, message: 'Loading wallet...' };
         switch (method) {
             case 'listunspent':
-                return [{ address: ADDRESS, amount: 500 }];
+                return [{ address: ADDRESS, amount: wallet.funds ?? 500 }];
             case 'getaddressinfo':
                 if (wallet.old) break;
                 return { ismine: true };
             case 'validateaddress':
+                if (wallet.noAddress?.includes(param))
+                    return { isvalid: false };
                 return {
                     isvalid: true,
                     address: wallet.writes?.[param] ?? param,
@@ -279,9 +295,11 @@ function startWallet(wallet: Wallet) {
                 const details = [{ address: ADDRESS, category, amount: 50 }];
                 return { confirmations, details };
             }
-            case 'sendmany':
-                if (wallet.paying === 'short of funds once') {
-                    wallet.paying = undefined;
+            case 'sendmany': {
+                const refused = refusal(wallet, fee);
+                if (refused) return refused;
+                if (wallet.short) {
+                    wallet.short--;
                     // as the processor reads it
                     return { code: -6, message: 'insufficient funds' };
                 }
@@ -292,6 +310,7 @@ function startWallet(wallet: Wallet) {
                 return wallet.paying
                     ? { code: -4, message: 'Transaction too large' }
                     : wallet.sent!.at(-1)!.txid;
+            }
         }
         return { code: -32601, message: 'Method not found' };
     };
@@ -313,9 +332,11 @@ function startWallet(wallet: Wallet) {
                 if (paying === 'says so in HTML' || paying === 'breaks off')
                     stops = paying;
                 if (
-                    stops || paying === 'no txid'
+                    !refusal(wallet, asked.params[1]) &&
+                    !wallet.short &&
+                    (stops || paying === 'no txid'
                         ? !wallet.forgets
-                        : !paying || paying === 'refuses, but has it'
+                        : !paying || paying === 'refuses, but has it')
                 )
                     (wallet.sent ??= []).push({
                         txid: `payment ${wallet.payments!.length}`,
@@ -532,6 +553,29 @@ test('two blocks of one height: the wrong one is found when the chain is 100 blo
     assert.deepEqual(await p.books(), { ...waiting, duplicate: ['stale'] });
 });
 
+test('two blocks of one height, and neither is on the chain: the round goes back to the miners, once', async (t) => {
+    if (!available) return t.skip('no redis');
+    const wallet: Wallet = {
+        height: ROUND + 100,
+        transactions: {},
+        chain: { [ROUND]: 'of another pool' }
+    };
+    const p = await payments(wallet, ['ours', 'ours too']);
+    for (let i = 0; i < 2; i++) {
+        await p.run();
+        const { kicked, duplicate, ...rest } = await p.books();
+        assert.deepEqual([...kicked, ...duplicate].sort(), [
+            'ours',
+            'ours too'
+        ]);
+        assert.equal(kicked.length, 1);
+        assert.deepEqual(
+            { ...rest, kicked: [], duplicate: [] },
+            { ...books, current: '7' }
+        );
+    }
+});
+
 test('the payment daemon fails at any question: nothing changes, and the next run comes', async (t) => {
     if (!available) return t.skip('no redis');
     const wallet: Wallet = {
@@ -660,13 +704,164 @@ test('the payments that the daemon refuses are tried again, and then they are in
         { [ADDRESS]: 49.9996 }
     ]);
 });
+test('a name that is no address keeps its balance, and the others are paid', async (t) => {
+    if (!available) return t.skip('no redis');
+    const wallet: Wallet = { ...mature(), noAddress: ['nobody'] };
+    const p = await payments(wallet, ['ours'], { minimumPayment: 1 });
+    const key = (name: string) => `${p.coin}:${name}`;
+    // no address at all, no name, and what is as long as the hash of a key
+    const odd = { 'nobody.rig': '5', '': '3', ['zz'.repeat(20)]: '2' };
+    await redis.hSet(key('balances'), odd);
+    // the daemon does not say what an address is: nothing is paid, or lost
+    wallet.fails = ['validateaddress'];
+    await p.run();
+    assert.deepEqual(await p.books(), waiting);
+    assert.equal(await redis.hGet(key('stats'), 'lastPaymentRun'), null);
+    wallet.fails = [];
+    const before = Date.now();
+    await p.run();
+    assert.deepEqual(await p.books(), paidOnce);
+    const all = { [ADDRESS]: 49.9996, nobody: 5 };
+    assert.deepEqual(wallet.payments, [all, all, { [ADDRESS]: 49.9996 }]);
+    assert.deepEqual((await p.records())[0].amounts, { [ADDRESS]: 49.9996 });
+    assert.deepEqual({ ...(await redis.hGetAll(key('balances'))) }, odd);
+    assert.deepEqual(
+        { ...(await redis.hGetAll(key('payouts'))) },
+        { [MINER]: '49.9996' }
+    );
+    assert.ok(
+        Number(await redis.hGet(key('stats'), 'lastPaymentRun')) >= before
+    );
+    // the next runs hold nobody up for it
+    await p.run();
+    assert.deepEqual({ ...(await redis.hGetAll(key('balances'))) }, odd);
+    assert.equal((await p.records()).length, 1);
+});
+test('one address in two spellings is paid once, what both have', async (t) => {
+    if (!available) return t.skip('no redis');
+    const wallet: Wallet = { ...mature(), writes: { COIN1Q: 'coin1q' } };
+    const p = await payments(wallet, ['ours'], { minimumPayment: 1 });
+    const key = (name: string) => `${p.coin}:${name}`;
+    await redis.hSet(key('balances'), { 'COIN1Q.a': '2', 'coin1q.b': '3' });
+    await p.run();
+    assert.deepEqual(wallet.payments, [
+        { [ADDRESS]: 49.9996, COIN1Q: 2, coin1q: 3 },
+        { [ADDRESS]: 49.9996, coin1q: 5 }
+    ]);
+    assert.deepEqual((await p.records())[0].amounts, {
+        [ADDRESS]: 49.9996,
+        coin1q: 5
+    });
+    assert.deepEqual(
+        { ...(await redis.hGetAll(key('payouts'))) },
+        { [MINER]: '49.9996', 'COIN1Q.a': '2', 'coin1q.b': '3' }
+    );
+});
+test('once a payment was refused, an address counts with all its spellings, also below the minimum', async (t) => {
+    if (!available) return t.skip('no redis');
+    const wallet: Wallet = {
+        ...mature(),
+        noAddress: ['nobody'],
+        writes: { COIN1Q: 'coin1q' }
+    };
+    const p = await payments(wallet, ['ours'], { minimumPayment: 1 });
+    const key = (name: string) => `${p.coin}:${name}`;
+    await redis.hSet(key('balances'), {
+        'nobody.rig': '5',
+        'COIN1Q.a': '0.6',
+        'coin1q.b': '0.7'
+    });
+    await p.run();
+    assert.deepEqual(wallet.payments, [
+        { [ADDRESS]: 49.9996, nobody: 5 },
+        { [ADDRESS]: 49.9996, coin1q: 1.3 }
+    ]);
+    assert.deepEqual(
+        { ...(await redis.hGetAll(key('balances'))) },
+        { 'nobody.rig': '5', 'COIN1Q.a': '0', 'coin1q.b': '0' }
+    );
+});
+test('a debt counts against every spelling of its address, before anything is sent', async (t) => {
+    if (!available) return t.skip('no redis');
+    for (const [credit, debt] of [
+        ['COIN1Q.a', 'coin1q'],
+        ['coin1q.a', 'COIN1Q']
+    ]) {
+        const wallet: Wallet = { ...mature(), writes: { COIN1Q: 'coin1q' } };
+        const p = await payments(wallet, ['ours'], { minimumPayment: 1 });
+        const key = (name: string) => `${p.coin}:${name}`;
+        await redis.hSet(key('balances'), { [credit]: '5', [debt]: '-3' });
+        await p.run();
+        assert.deepEqual(wallet.payments, [{ [ADDRESS]: 49.9996, coin1q: 2 }]);
+        assert.deepEqual(
+            { ...(await redis.hGetAll(key('balances'))) },
+            { [credit]: '0', [debt]: '0' }
+        );
+    }
+});
+test('a payment gets smaller up to four times, however often it was refused for a name', async (t) => {
+    if (!available) return t.skip('no redis');
+    for (const [short, paidAtLast] of [
+        [4, true],
+        [5, false]
+    ] as const) {
+        const wallet: Wallet = { ...mature(), noAddress: ['nobody'], short };
+        const p = await payments(wallet, ['ours'], { minimumPayment: 1 });
+        await redis.hSet(`${p.coin}:balances`, 'nobody.rig', '5');
+        await p.run();
+        assert.equal(wallet.payments!.length, 6);
+        assert.deepEqual(wallet.payments!.at(-1), { [ADDRESS]: 49.7996016 });
+        const { paid, confirmed } = await p.books();
+        assert.deepEqual(
+            [paid, confirmed],
+            paidAtLast ? ['49.7996016', ['ours']] : [null, []]
+        );
+    }
+});
+test('who is below the minimum once less is paid keeps the whole reward', async (t) => {
+    if (!available) return t.skip('no redis');
+    const wallet: Wallet = { ...mature(), short: 1 };
+    const p = await payments(wallet, ['ours'], { minimumPayment: 49.9996 });
+    await p.run();
+    assert.equal(wallet.payments!.length, 1);
+    assert.deepEqual(await p.books(), {
+        ...books,
+        confirmed: ['ours'],
+        balance: '49.9996'
+    });
+});
+test('a wallet that has just what it owes cannot pay the fee: the run is not done', async (t) => {
+    if (!available) return t.skip('no redis');
+    const wallet: Wallet = { ...mature(), funds: 49.9996 };
+    const p = await payments(wallet, ['ours'], { minimumPayment: 1 });
+    const done = () => redis.hGet(`${p.coin}:stats`, 'lastPaymentRun');
+    await p.run();
+    assert.equal(wallet.payments, undefined);
+    assert.deepEqual(await p.books(), waiting);
+    assert.ok(p.logs.some((l) => /^error.*Insufficient funds \(49/.test(l)));
+    assert.equal(await done(), null);
+    wallet.funds = 50;
+    await p.run();
+    assert.deepEqual(await p.books(), paidOnce);
+    assert.ok(await done());
+    // nothing is owed: that is no want of funds
+    wallet.funds = 0;
+    p.logs.length = 0;
+    await redis.del(`${p.coin}:stats`);
+    await p.run();
+    assert.ok(await done());
+    assert.deepEqual(
+        p.logs.filter((l) => l.startsWith('error')),
+        []
+    );
+});
 test('a payment that was booked by hand is a debt: the address is paid what it earns beyond it', async (t) => {
     if (!available) return t.skip('no redis');
     // The rig earns 49.9996. A debt on the address is read before its entry.
     const cases: Array<{
         booked: number;
         on: string;
-        paying?: Wallet['paying'];
+        short?: number;
         sent?: object[];
         balances: object;
         payouts: object;
@@ -693,7 +888,7 @@ test('a payment that was booked by hand is a debt: the address is paid what it e
             // 0.1 % of the reward is withheld, not of the debt
             booked: 30,
             on: ADDRESS,
-            paying: 'short of funds once',
+            short: 1,
             sent: [{ [ADDRESS]: 19.9996 }, { [ADDRESS]: 19.9496004 }],
             balances: { [ADDRESS]: '0' },
             payouts: { [ADDRESS]: '0', [MINER]: '49.9496004' },
@@ -708,8 +903,8 @@ test('a payment that was booked by hand is a debt: the address is paid what it e
             total: '49.9'
         }
     ];
-    for (const { booked, on, paying, sent, ...after } of cases) {
-        const wallet: Wallet = { ...mature(), paying };
+    for (const { booked, on, short, sent, ...after } of cases) {
+        const wallet: Wallet = { ...mature(), short };
         const p = await payments(wallet, ['ours'], { minimumPayment: 1 });
         const key = (name: string) => `${p.coin}:${name}`;
         // as in docs/guide.md
@@ -837,15 +1032,19 @@ test('a payment that the node refuses again is in the log, the others go out, an
         score: time,
         value: JSON.stringify({ time, txid: 'the old one', paid: 100 })
     });
+    const done = () => redis.hGet(`${p.coin}:stats`, 'lastPaymentRun');
     for (let runs = 1; runs <= 2; runs++) {
         await p.run();
         assert.deepEqual(wallet.given, ['payment 1']);
         const told = p.logs.filter((l) => l.startsWith('error'));
         assert.equal(told.length, runs);
         assert.match(told.at(-1)!, /the old one is in the books.*too-long/);
+        // whoever watches the payments hears of it
+        assert.equal(await done(), null);
     }
     wallet.takes = since019;
     await p.run();
+    assert.ok(await done());
     assert.deepEqual(wallet.given, ['payment 1', 'the old one']);
     assert.equal(wallet.payments!.length, 1);
 });
@@ -870,6 +1069,11 @@ test('the daemon fails while payments that did not go out are looked for: paymen
         assert.equal((await p.records()).length, 1, method);
         assert.ok(
             p.logs.some((l) => l.startsWith('error') && l.includes(method)),
+            method
+        );
+        assert.equal(
+            await redis.hGet(`${p.coin}:stats`, 'lastPaymentRun'),
+            null,
             method
         );
         wallet.fails = wallet.meanwhile = undefined;

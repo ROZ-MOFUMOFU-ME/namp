@@ -334,7 +334,7 @@ class DaemonInterface extends events.EventEmitter {
                     // this — "invalid content type, only application/json is
                     // supported".
                     'Content-Type': 'application/json',
-                    'Content-Length': jsonData.length
+                    'Content-Length': Buffer.byteLength(jsonData)
                 },
                 agent: instance.myagent
             };
@@ -453,7 +453,7 @@ class DaemonInterface extends events.EventEmitter {
                     jsonrpc: '2.0',
                     method: cmdArray[i][0],
                     params: cmdArray[i][1],
-                    id: Date.now() + Math.floor(Math.random() * 10) + i
+                    id: i // its place in the list
                 });
             }
 

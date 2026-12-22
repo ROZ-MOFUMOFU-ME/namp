@@ -603,6 +603,9 @@ export default function (
                                         totalPaid: replies[i + 2]
                                             ? replies[i + 2].totalPaid || 0
                                             : 0,
+                                        lastPaymentRun: replies[i + 2]
+                                            ? replies[i + 2].lastPaymentRun || 0
+                                            : 0,
                                         networkBlocks: replies[i + 2]
                                             ? replies[i + 2].networkBlocks || 0
                                             : 0,

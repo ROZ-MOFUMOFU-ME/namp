@@ -556,6 +556,14 @@ const dispatchCliCommand = function (
     options: any,
     reply: any
 ) {
+    // every command is for a coin; without its name the pool workers died
+    if (
+        ['blocknotify', 'coinswitch', 'reloadpool'].includes(command) &&
+        typeof params[0] !== 'string'
+    ) {
+        reply(command + ': no coin name');
+        return;
+    }
     switch (command) {
         case 'blocknotify':
             Object.keys(cluster.workers as any).forEach(function (id: string) {

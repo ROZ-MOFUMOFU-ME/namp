@@ -61,8 +61,11 @@ class VarDiff extends events.EventEmitter {
         const variance =
             varDiffOptions.targetTime * (varDiffOptions.variancePercent / 100);
 
-        const bufferSize =
-            (varDiffOptions.retargetTime / varDiffOptions.targetTime) * 4;
+        // a whole number: a buffer of any other size is never full, and its
+        // average was that of the whole connection
+        const bufferSize = Math.ceil(
+            (varDiffOptions.retargetTime / varDiffOptions.targetTime) * 4
+        );
         const tMin = varDiffOptions.targetTime - variance;
         const tMax = varDiffOptions.targetTime + variance;
 

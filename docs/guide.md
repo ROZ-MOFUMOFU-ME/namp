@@ -614,7 +614,11 @@ Besides the stats endpoints under `/api` the portal serves:
 - `GET /api/metrics` — Prometheus exposition format: pool and algorithm
   hashrate, shares, blocks, network stats, prices, wallet balances.
 - `GET /api/health` — readiness probe: `200` ok, `503` degraded (used by
-  the Docker healthcheck).
+  the Docker healthcheck). `payments` has, for each coin, the unix time its
+  payment run last came to its end, whether or not anybody was to be paid. A
+  run does not count when it failed, was short of funds, or has left a payment
+  that did not go out. When the time falls some intervals behind, look at the
+  log: payments stand still.
 
 ## Branding
 

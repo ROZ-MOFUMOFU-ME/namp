@@ -26,6 +26,39 @@ generated commit list, this file the summary.
   found it got nearly all of the reward. The first round stays now, and the
   shares since then count for the next one. `pplns` was not affected (it
   pays by its window).
+- When neither of two blocks of one height is on the chain, their shares go
+  back to the current round, as with any orphan. They were lost.
+- One name that is no address no longer holds up the payments of everyone.
+  The daemon refuses a whole `sendmany` for one such name, or for one
+  address in two spellings, and the pool sent the same one again in every
+  run. After such a refusal it now asks the daemon about every address
+  (`validateaddress`), keeps the balance of a name that is none, counts the
+  spellings of one address as one and pays the rest. With a debt in the books
+  (a payment that was booked by hand) it asks before the first try, so that
+  the debt counts against every spelling of its address.
+- When less is paid because the fee does not fit in, whoever is then below
+  the minimum keeps the whole reward. A part of it was lost.
+- A share is booked for a name that has logged in on its connection.
+  `mining.submit` carries a name that nobody had checked. With one login the
+  share is its own, whatever name it carries; with several, as a proxy has
+  them, one with another name is answered with `unauthorized worker`. A name
+  that is refused no longer stops the others of its connection, and a
+  connection may log in with up to 1000 names. A share that comes before the
+  answer to its login brings no ban.
+- After a change of difficulty the one before it counts for 60 seconds,
+  from the first job after the change. It had no end, and a miner that did
+  not take up the new difficulty got more than its work.
+- `GET /api/health` has `payments`: for each coin, when its payment run last
+  came to its end with nothing wrong. A monitor can tell by it that payments
+  stand still.
+- A message that the CLI port cannot read is answered with `failed: ...`. It
+  ended the master, and the pool with it.
+- Smaller fixes: a ban lasts as long as `banning.time` says (it ended at the
+  next purge); vardiff adjusts by the last shares also when
+  `retargetTime / targetTime * 4` is no whole number; the web process ends,
+  and is started again, when it cannot have its port; `coinswitch` moves the
+  miners of the auto-switch ports; a request to the getwork port ends after
+  10,000 characters.
 - `blockRefreshInterval` polls again. Since 0.3.0 the pool asked the
   daemon for a block template once at start and never again, so a pool
   heard of a new block only over P2P, from `blocknotify`, or when

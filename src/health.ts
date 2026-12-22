@@ -5,6 +5,10 @@
  * "ok" means the stats loop has produced a recent snapshot (the portal is
  * gathering data); "degraded" means no snapshot yet or a stale one (e.g. Redis
  * or the stats cycle is wedged). Served at /api/health.
+ *
+ * "payments" has, for each coin, the unix time its payment run last came to its
+ * end, whether or not anybody was to be paid. A run that failed, or that could
+ * not pay for want of funds, does not count.
  */
 
 export interface StatsSnapshot {
@@ -18,6 +22,7 @@ export interface HealthSummary {
     uptimeSeconds: number;
     pools: number;
     statsAgeSeconds: number | null;
+    payments: Record<string, number>;
     time: number;
 }
 
@@ -34,11 +39,17 @@ export function buildHealth(
     const statsAge =
         snapshotTime != null ? Math.max(0, nowSec - snapshotTime) : null;
     const healthy = statsAge != null && statsAge <= (maxStatsAgeSec || 900);
+    const payments: Record<string, number> = {};
+    for (const [coin, pool] of Object.entries<any>(stats.pools || {})) {
+        const run = Number(pool?.poolStats?.lastPaymentRun);
+        if (run > 0) payments[coin] = Math.round(run / 1000);
+    }
     return {
         status: healthy ? 'ok' : 'degraded',
         uptimeSeconds: Math.round(uptimeSec || 0),
         pools: pools,
         statsAgeSeconds: statsAge,
+        payments,
         time: nowSec
     };
 }

@@ -65,8 +65,13 @@ function rawClient(port: number) {
     };
 }
 
-async function startServer(port: number, authorizeFn?: any) {
+async function startServer(
+    port: number,
+    authorizeFn?: any,
+    banning: any = { enabled: false }
+) {
     const seen = {
+        server: undefined as any,
         clients: [] as any[],
         subscriptions: 0,
         submits: [] as any[],
@@ -76,7 +81,7 @@ async function startServer(port: number, authorizeFn?: any) {
         {
             ports: { [port]: { diff: 8 } },
             coin: { name: 'input', symbol: 'INP', algorithm: 'sha256' },
-            banning: { enabled: false },
+            banning,
             connectionTimeout: 600,
             jobRebroadcastTimeout: 55
         },
@@ -85,6 +90,7 @@ async function startServer(port: number, authorizeFn?: any) {
                 cb({ error: null, authorized: true, disconnect: false }))
     );
     cleanup.push(() => server.stop());
+    seen.server = server;
     server.on('client.connected', (client: any) => {
         seen.clients.push(client);
         client.on('subscription', (_params: any, cb: any) => {
@@ -202,6 +208,187 @@ test('a share has one spelling', async () => {
         assert.deepEqual(reply.error, INVALID, JSON.stringify(odd[i]));
     }
     assert.equal(seen.submits.length, 3, 'none of them reached the pool');
+});
+
+test('a share goes to a name that has logged in', async () => {
+    const port = await freePort();
+    let answerSlow = () => {};
+    const seen = await startServer(
+        port,
+        (_ip: any, _port: any, worker: string, _pass: any, cb: any) => {
+            const answer = () =>
+                cb({ error: null, authorized: worker !== 'nobody' });
+            if (worker === 'slow') answerSlow = answer;
+            else answer();
+        },
+        {
+            enabled: true,
+            time: 600,
+            invalidPercent: 50,
+            checkThreshold: 4,
+            purgeInterval: 300
+        }
+    );
+    const c = rawClient(port);
+    await c.connected();
+    let id = 0;
+    const ask = async (method: string, params: any[]) => {
+        c.send({ id: ++id, method, params });
+        const { result, error } = await c.waitFor(id);
+        return result ?? error?.[1];
+    };
+    const login = (name: string) => ask('mining.authorize', [name, 'x']);
+    const submit = (name: string) =>
+        ask('mining.submit', [name, 'job', '00000000', '5f5e1000', 'abcdef01']);
+    const booked = () => seen.submits.splice(0).map((s) => s.name);
+    const refused = 'unauthorized worker';
+
+    await ask('mining.subscribe', []);
+    assert.equal(await submit('wallet.a'), refused);
+    assert.equal(await login('wallet.a'), true);
+    // one login: the share is its own, whatever name it has
+    for (const name of ['wallet.a', 'someone else', ''])
+        assert.equal(await submit(name), true);
+    assert.deepEqual(booked(), ['wallet.a', 'wallet.a', 'wallet.a']);
+
+    // several (a proxy): only names that have logged in, and one that is
+    // refused takes nothing from the others, and brings them no ban
+    assert.equal(await login('wallet.b'), true);
+    assert.equal(await login('nobody'), false);
+    assert.equal(await submit('wallet.a'), true);
+    c.send({ id: 1001, method: 'mining.authorize', params: ['slow', 'x'] });
+    for (const name of ['nobody', 'slow', 'someone else', ''])
+        assert.equal(await submit(name), refused);
+    answerSlow();
+    assert.equal((await c.waitFor(1001)).result, true);
+    for (const name of ['wallet.a', 'wallet.b', 'slow'])
+        assert.equal(await submit(name), true);
+    // logs in once more: it goes on mining until the answer
+    c.send({ id: 1002, method: 'mining.authorize', params: ['slow', 'x'] });
+    assert.equal(await submit('slow'), true);
+    assert.deepEqual(booked(), [
+        'wallet.a',
+        'wallet.a',
+        'wallet.b',
+        'slow',
+        'slow'
+    ]);
+
+    // a miner that does not wait for the answer to its login gets no ban, and
+    // one whose only login was refused still does
+    const share = ['slow', 'job', '00000000', '5f5e1000', 'abcdef01'];
+    for (const [name, shares] of [
+        ['slow', 6],
+        ['nobody', 4]
+    ] as const) {
+        const other = rawClient(port);
+        await other.connected();
+        other.send({ id: 1, method: 'mining.subscribe', params: [] });
+        other.send({ id: 2, method: 'mining.authorize', params: [name, 'x'] });
+        for (let i = 0; i < shares; i++) {
+            other.send({ id: 10 + i, method: 'mining.submit', params: share });
+            const { error } = await other.waitFor(10 + i);
+            assert.equal(error[1], refused);
+        }
+        if (name === 'nobody') {
+            assert.ok(other.socket.destroyed || (await other.closed()));
+            continue;
+        }
+        answerSlow();
+        assert.equal((await other.waitFor(2)).result, true);
+        other.send({ id: 3, method: 'mining.submit', params: share });
+        assert.equal((await other.waitFor(3)).result, true);
+        assert.deepEqual(booked(), ['slow']);
+    }
+
+    // the switch to another coin takes all the logins along
+    const next = await startServer(await freePort());
+    next.server.manuallyAddStratumClient(seen.clients[0]);
+    const [moved]: any[] = Object.values(next.server.getStratumClients());
+    assert.deepEqual(
+        [...moved.logins.keys()],
+        ['wallet.a', 'wallet.b', 'nobody', 'slow']
+    );
+});
+
+test('a connection has a limited number of names', async () => {
+    const port = await freePort();
+    const seen = await startServer(port);
+    const c = rawClient(port);
+    await c.connected();
+    for (let i = 0; i < 1000; i += 100) {
+        for (let n = i; n < i + 100; n++)
+            c.send({
+                method: 'mining.authorize',
+                params: [`wallet.${n}`, 'x']
+            });
+        c.send({ id: 10 + i, method: 'mining.subscribe', params: [] });
+        await c.waitFor(10 + i);
+    }
+    c.send({ id: 1, method: 'mining.authorize', params: ['one more', 'x'] });
+    assert.equal((await c.waitFor(1)).result, false);
+    c.send({ id: 2, method: 'mining.authorize', params: ['wallet.0', 'x'] });
+    assert.equal((await c.waitFor(2)).result, true);
+    assert.equal(seen.clients[0].logins.size, 1000);
+});
+
+test('the difficulty before a change counts for a minute after the first job of the new one', async (t) => {
+    const port = await freePort();
+    const seen = await startServer(port);
+    const c = rawClient(port);
+    await c.connected();
+    c.send({ id: 1, method: 'mining.subscribe', params: [] });
+    c.send({ id: 2, method: 'mining.authorize', params: ['wallet', 'x'] });
+    assert.equal((await c.waitFor(2)).result, true);
+    const client = seen.clients[0];
+    const now = Date.now;
+    let ahead = 0;
+    t.mock.method(Date, 'now', () => now() + ahead * 1000);
+    let id = 10;
+    const previous = async (seconds: number) => {
+        ahead += seconds;
+        c.send({
+            id: ++id,
+            method: 'mining.submit',
+            params: ['wallet', 'job', '00000000', '5f5e1000', 'abcdef01']
+        });
+        assert.equal((await c.waitFor(id)).result, true);
+        return client.previousDifficulty;
+    };
+    client.sendDifficulty(8);
+    client.sendMiningJob(['a'], null);
+    client.sendDifficulty(16);
+    // the miner takes a new difficulty with the next job
+    assert.equal(await previous(120), 8);
+    client.sendMiningJob(['b'], null);
+    assert.equal(await previous(55), 8);
+    client.sendMiningJob(['c'], null);
+    assert.equal(await previous(10), undefined);
+    client.sendDifficulty(32);
+    client.sendMiningJob(['d'], null);
+    assert.equal(await previous(55), 16);
+    assert.equal(await previous(10), undefined);
+});
+
+test('a ban lasts as long as it is set to', async () => {
+    const port = await freePort();
+    const { server } = await startServer(port, undefined, {
+        enabled: true,
+        time: 1,
+        invalidPercent: 50,
+        checkThreshold: 50,
+        purgeInterval: 0.05
+    });
+    server.addBannedIP(HOST);
+    await new Promise((r) => setTimeout(r, 300));
+    const early = rawClient(port);
+    await early.connected();
+    assert.equal(await early.closed(), true, 'after a third of it');
+    await new Promise((r) => setTimeout(r, 900));
+    const late = rawClient(port);
+    await late.connected();
+    late.send({ id: 1, method: 'mining.subscribe', params: [] });
+    assert.equal((await late.waitFor(1)).error, null, 'when it is over');
 });
 
 test('a usual login still reads the password options', async () => {

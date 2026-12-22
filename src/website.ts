@@ -328,7 +328,10 @@ export default function (this: any, logger: Logger) {
             app.listen(
                 portalConfig.website.port,
                 portalConfig.website.host,
-                function () {
+                function (error?: Error) {
+                    // Express 5 hands it over instead of throwing. The
+                    // process ends, and the master starts the next one.
+                    if (error) throw error;
                     logger.debug(
                         logSystem,
                         'Server',

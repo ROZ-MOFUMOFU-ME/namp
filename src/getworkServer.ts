@@ -240,7 +240,11 @@ const GetworkServer = function (
         };
         return function (req: any, res: any) {
             let body = '';
-            req.on('data', (c: any) => (body += c));
+            req.on('data', (c: any) => {
+                body += c;
+                // a share is some 500 characters
+                if (body.length > 10000) req.destroy();
+            });
             req.on('end', function () {
                 if (paused) {
                     res.setHeader('Content-Type', 'application/json');

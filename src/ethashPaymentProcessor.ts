@@ -636,7 +636,10 @@ function SetupForPool(
     }
 
     async function processPayouts() {
-        if (!(await settleLastPayout())) return;
+        if (!(await settleLastPayout())) {
+            paidAll = false;
+            return;
+        }
         const read: any = await redisClient
             .multi()
             .hGetAll(`${coin}:balances`)
@@ -668,6 +671,7 @@ function SetupForPool(
             // same for one that is no number: Redis could not subtract from it.
             if (!Number.isFinite(coins) || coins > LEGACY_WEI_THRESHOLD) {
                 cycle.payoutErrors++;
+                paidAll = false;
                 logger.error(
                     logSystem,
                     logComponent,
@@ -703,6 +707,7 @@ function SetupForPool(
                     unlocked = true;
                 } catch (e: any) {
                     cycle.payoutErrors++;
+                    paidAll = false;
                     logger.error(
                         logSystem,
                         logComponent,
@@ -714,6 +719,7 @@ function SetupForPool(
 
             const failed = (e: any) => {
                 cycle.payoutErrors++;
+                paidAll = false;
                 logger.error(
                     logSystem,
                     logComponent,
@@ -792,6 +798,7 @@ function SetupForPool(
                 refusal = await send(sending);
             } catch (e: any) {
                 cycle.payoutErrors++;
+                paidAll = false;
                 logger.error(
                     logSystem,
                     logComponent,
@@ -852,6 +859,8 @@ function SetupForPool(
     // credit a block twice.
     let resolving = false;
     let paying = false;
+    // whether the payout run has paid everyone it was to pay
+    let paidAll = true;
 
     async function resolveCycle() {
         if (!resolving) {
@@ -879,11 +888,24 @@ function SetupForPool(
         }
     }
 
+    async function payoutRun() {
+        paidAll = true;
+        await processPayouts();
+        // when a run last came to its end with nothing wrong, for whoever
+        // watches the payments (/api/health)
+        if (paidAll)
+            await redisClient.hSet(
+                `${coin}:stats`,
+                'lastPaymentRun',
+                Date.now()
+            );
+    }
+
     async function payoutCycle() {
         if (!paying) {
             paying = true;
             try {
-                await processPayouts();
+                await payoutRun();
                 if (cycle.paid || cycle.payoutErrors) summarize();
             } catch (e: any) {
                 logger.error(
@@ -910,7 +932,7 @@ function SetupForPool(
                 16
             );
             await processPendingBlocks(currentHeight);
-            await processPayouts();
+            await payoutRun();
         },
         stop: async () => {
             stopped = true;
